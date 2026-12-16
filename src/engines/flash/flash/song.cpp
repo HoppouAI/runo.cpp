@@ -925,7 +925,7 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
                     const int planned = duration > 0 ? std::min(music_limit, (int) std::lround(duration * FRAME_RATE)) : music_limit;
                     progress("music", (int) music.size(), std::max(planned, (int) music.size()));
                 }
-                if (req.stream && !prompt_ids.empty()) {
+                if (req.stream && req.overlap && !prompt_ids.empty()) {
                     if (!renderer.joinable()) start_renderer();
                     stream_cv.notify_one();
                 }

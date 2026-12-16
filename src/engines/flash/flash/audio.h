@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -34,6 +35,14 @@ class Audio {
     ~Audio();
     // device is a ggml device name like CUDA0, empty picks the best one
     bool        load(const std::string & dit, const std::string & decoder, const std::string & device, std::string * err, const std::string & decoder_device = "");
+    // remembers the files without loading them, denoise and decode load them on first use
+    bool        configure(const std::string & dit, const std::string & decoder, const std::string & device, std::string * err, const std::string & decoder_device = "");
+    bool        loaded() const;
+    bool        ensure(std::string * err);
+    void        unload();  // a second gpu for the decoder keeps both loaded, the shared backend cannot be split again
+    bool        can_unload() const;
+    size_t      weight_bytes() const;
+    std::function<void(size_t bytes)> before_load;
     bool        load_translator(const std::string & path);
     bool        has_translator() const;
     // yue2 vae latent [frames, 64] in, flash latent [frames, 128] out

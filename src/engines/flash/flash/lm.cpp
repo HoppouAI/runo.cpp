@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <random>
 #include <stdexcept>
 
@@ -70,6 +71,10 @@ void filtered_log(enum ggml_log_level level, const char * text, void * user_data
 }  // namespace
 
 struct Lm::Impl {
+    llama_model *            vocab_model = nullptr;  // stays when the weights are unloaded so tokenizing keeps working
+    LmOptions                opts;
+    int                      lane_context = 0;
+    std::string              drafter_path;
     llama_model *            model   = nullptr;
     llama_context *          context = nullptr;
     const llama_vocab *      vocab   = nullptr;
@@ -111,6 +116,7 @@ struct Lm::Impl {
     bool          extend_lane(int lane, const std::vector<llama_token> & ids, std::vector<llama_token> & cache);
     SampleResult  sample_speculative_guided(const Recipe & r, const std::vector<llama_token> & ids, const std::vector<Lane> & lanes, const TokenFn & on_token, const CancelFn & cancelled);
     std::string   piece(llama_token token) const;
+    bool          load_weights(std::string * err);
 };
 
 static double probability(const Distribution & d, llama_token token) {
@@ -810,15 +816,79 @@ SampleResult Lm::Impl::sample_speculative_guided(const Recipe & r, const std::ve
 Lm::Lm() : d(new Impl) {}
 
 Lm::~Lm() {
-    if (d->speculative) common_speculative_free(d->speculative);
-    if (!d->target) {
-        if (d->context) llama_free(d->context);
-        if (d->model) llama_model_free(d->model);
-    }
-    if (d->markov.file) fclose(d->markov.file);
+    unload();
+    if (d->vocab_model) llama_model_free(d->vocab_model);
 }
 
 bool Lm::load(const LmOptions & opts, std::string * err) {
+    d->opts = opts;
+    llama_backend_init();
+    llama_log_set(filtered_log, nullptr);
+    if (!d->vocab_model) {
+        llama_model_params vparams = llama_model_default_params();
+        vparams.vocab_only         = true;
+        d->vocab_model             = llama_model_load_from_file(opts.model.c_str(), vparams);
+        if (!d->vocab_model) {
+            if (err) *err = "cannot read the vocabulary of " + opts.model;
+            return false;
+        }
+        d->vocab   = llama_model_get_vocab(d->vocab_model);
+        d->n_vocab = llama_vocab_n_tokens(d->vocab);
+    }
+    // the weights load on first use or when the owner prewarms
+    d->spare_lanes  = 3;
+    d->lane_context = opts.context;
+    return true;
+}
+
+bool Lm::loaded() const {
+    return d->context != nullptr;
+}
+
+bool Lm::ensure(std::string * err) {
+    if (d->context) return true;
+    if (d->opts.vocab_only) {
+        if (err) *err = "this language model was opened for its vocabulary only";
+        return false;
+    }
+    if (before_load) before_load(weight_bytes());
+    const auto started = std::chrono::steady_clock::now();
+    if (!d->load_weights(err)) {
+        unload();
+        return false;
+    }
+    fprintf(stderr, "[LM] loaded %s in %.1f s\n", d->opts.model.c_str(), seconds_since(started));
+    return true;
+}
+
+void Lm::unload() {
+    if (!d->context) return;
+    if (d->speculative) common_speculative_free(d->speculative);
+    d->speculative = nullptr;
+    if (d->lora) llama_adapter_lora_free(d->lora);
+    d->lora       = nullptr;
+    d->lora_on    = false;
+    d->lora_path.clear();
+    d->lora_scale = 0.0f;
+    d->drafter.reset();
+    d->draft_context = nullptr;
+    if (d->target) d->target.reset();
+    else {
+        llama_free(d->context);
+        llama_model_free(d->model);
+    }
+    d->context = nullptr;
+    d->model   = nullptr;
+    if (d->markov.file) fclose(d->markov.file);
+    d->markov = MarkovHead();
+    d->decoded.clear();
+    d->decoded_neg.clear();
+    d->exact = false;
+    fprintf(stderr, "[LM] unloaded\n");
+}
+
+bool Lm::Impl::load_weights(std::string * err) {
+    Impl *      d            = this;
     std::string drafter_path = opts.drafter;
     if (!drafter_path.empty()) {
         gguf_context * meta = gguf_init_from_file(opts.model.c_str(), { true, nullptr });
@@ -936,8 +1006,8 @@ bool Lm::load(const LmOptions & opts, std::string * err) {
         }
     }
     if (g_dropped_notices) fprintf(stderr, "[LM] filtered %llu vocabulary notices\n", g_dropped_notices);
-    d->vocab   = llama_model_get_vocab(d->model);
-    d->n_vocab = llama_vocab_n_tokens(d->vocab);
+    d->lane_context = (int) llama_n_ctx(d->context) / (d->spare_lanes + 1);
+    d->drafter_path = d->speculative ? drafter_path : "";
     if (d->speculative) d->markov_open(drafter_path);
     char desc[128];
     llama_model_desc(d->model, desc, sizeof(desc));
@@ -983,7 +1053,7 @@ std::string Lm::weight_type() const {
 }
 
 bool Lm::has_drafter() const {
-    return d->speculative != nullptr;
+    return !d->drafter_path.empty();
 }
 
 int Lm::guide_lanes() const {
@@ -991,7 +1061,19 @@ int Lm::guide_lanes() const {
 }
 
 int Lm::context() const {
-    return (int) llama_n_ctx(d->context) / (d->spare_lanes + 1);
+    return d->lane_context;
+}
+
+size_t Lm::weight_bytes() const {
+    std::error_code ec;
+    size_t          bytes = (size_t) std::filesystem::file_size(d->opts.model, ec);
+    if (!d->opts.drafter.empty()) bytes += (size_t) std::filesystem::file_size(d->opts.drafter, ec);
+    // kv for every lane plus the compute buffers, measured about 2.5 GB at the full context
+    return bytes + (size_t) d->opts.context * 4 * 24 * 1024 + ((size_t) 1300 << 20);
+}
+
+bool Lm::on_gpu() const {
+    return d->opts.gpu_layers != 0;
 }
 
 long long Lm::hidden_cells() {
@@ -1004,6 +1086,7 @@ bool Lm::use_lora(const std::string & path, float scale, std::string * err) {
     const bool off = path.empty() || scale == 0.0f;
     if (off && !d->lora_on) return true;
     if (!off && d->lora_on && path == d->lora_path && scale == d->lora_scale) return true;
+    if (!ensure(err)) return false;
     llama_adapter_lora * next = d->lora;
     if (!off && (path != d->lora_path || !d->lora)) {
         next = load_lora(d->model, path, err);
@@ -1040,6 +1123,8 @@ void Lm::hide_reference(const ReferenceHide & h) {
 
 std::vector<float> Lm::score(const std::vector<int> & ids, size_t from, int first, int last, const CancelFn & cancelled) {
     std::vector<float> out;
+    std::string        err;
+    if (!ensure(&err)) throw std::runtime_error(err);
     if (first < 0) first = 0, last = d->n_vocab - 1;
     if (from == 0 || from >= ids.size() || last < first || last >= d->n_vocab) return out;
     llama_memory_clear(llama_get_memory(d->context), true);
@@ -1089,6 +1174,8 @@ std::vector<float> Lm::score(const std::vector<int> & ids, size_t from, int firs
 
 SampleResult Lm::sample(const Recipe & r, const std::vector<int> & ids_in, const TokenFn & on_token, const CancelFn & cancelled, const std::vector<Lane> & lanes_in) {
     std::vector<llama_token> ids(ids_in.begin(), ids_in.end());
+    std::string              err;
+    if (!ensure(&err)) throw std::runtime_error(err);
     try {
         std::vector<Lane> lanes(lanes_in.begin(), lanes_in.begin() + std::min((int) lanes_in.size(), d->spare_lanes));
         if (!lanes.empty()) {

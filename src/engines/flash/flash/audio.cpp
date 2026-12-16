@@ -9,7 +9,10 @@
 
 #include <chrono>
 #include <deque>
+#include <filesystem>
 #include <mutex>
+#include <new>
+#include <stdexcept>
 
 namespace flash {
 
@@ -44,7 +47,39 @@ struct Audio::Impl {
     TextCache      prompts, lyrics;
     bool         loaded = false;
     std::mutex   mutex;
+    std::string  dit_path, decoder_path, device, decoder_device;
+    bool         split = false;  // the decoder got its own gpu
+    bool         ensure_locked(Audio & self, std::string * err);
 };
+
+bool Audio::Impl::ensure_locked(Audio & self, std::string * err) {
+    if (loaded) return true;
+    if (dit_path.empty()) {
+        if (err) *err = "the dit and decoder were never configured";
+        return false;
+    }
+    if (self.before_load) self.before_load(self.weight_bytes());
+    const auto started = std::chrono::steady_clock::now();
+    if (!device.empty() && !backend_set_device(device.c_str())) {
+        if (err) *err = "unknown ggml device " + device;
+        return false;
+    }
+    dit_load(&dit, dit_path.c_str());
+    if (!decoder_device.empty() && decoder_device != device) {
+        if (!backend_set_device(decoder_device.c_str())) {
+            if (err) *err = "unknown ggml device " + decoder_device;
+            return false;
+        }
+        // the dit keeps its own copy of the shared backend, a fresh cache gives the decoder its own gpu
+        g_backend_cache = {};
+        g_backend_refs  = 0;
+        split           = true;
+    }
+    audio_decoder_load(&decoder, decoder_path.c_str());
+    loaded = true;
+    fprintf(stderr, "[flash] dit and decoder loaded in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+    return true;
+}
 
 Audio::Audio() : d(new Impl) {}
 
@@ -59,23 +94,56 @@ Audio::~Audio() {
 }
 
 bool Audio::load(const std::string & dit, const std::string & decoder, const std::string & device, std::string * err, const std::string & decoder_device) {
-    if (!device.empty() && !backend_set_device(device.c_str())) {
+    return configure(dit, decoder, device, err, decoder_device) && ensure(err);
+}
+
+bool Audio::configure(const std::string & dit, const std::string & decoder, const std::string & device, std::string * err, const std::string & decoder_device) {
+    std::lock_guard<std::mutex> lock(d->mutex);
+    d->dit_path       = dit;
+    d->decoder_path   = decoder;
+    d->device         = device;
+    d->decoder_device = decoder_device;
+    // the small helpers load before the dit now, they should land on the same gpu
+    // the backend keeps the pointer, so it has to be our copy and not the caller's
+    if (!d->device.empty() && !backend_set_device(d->device.c_str())) {
         if (err) *err = "unknown ggml device " + device;
         return false;
     }
-    dit_load(&d->dit, dit.c_str());
-    if (!decoder_device.empty() && decoder_device != device) {
-        if (!backend_set_device(decoder_device.c_str())) {
-            if (err) *err = "unknown ggml device " + decoder_device;
-            return false;
-        }
-        // the dit keeps its own copy of the shared backend, a fresh cache gives the decoder its own gpu
-        g_backend_cache = {};
-        g_backend_refs  = 0;
-    }
-    audio_decoder_load(&d->decoder, decoder.c_str());
-    d->loaded = true;
     return true;
+}
+
+bool Audio::loaded() const {
+    return d->loaded;
+}
+
+bool Audio::ensure(std::string * err) {
+    std::lock_guard<std::mutex> lock(d->mutex);
+    return d->ensure_locked(*this, err);
+}
+
+bool Audio::can_unload() const {
+    return !d->split;
+}
+
+void Audio::unload() {
+    std::lock_guard<std::mutex> lock(d->mutex);
+    if (!d->loaded || d->split) return;
+    audio_decoder_free(&d->decoder);
+    dit_free(&d->dit);
+    d->dit.~Dit();
+    new (&d->dit) Dit();
+    d->decoder.~AudioDecoder();
+    new (&d->decoder) AudioDecoder{};
+    d->loaded = false;
+    fprintf(stderr, "[flash] dit and decoder unloaded\n");
+}
+
+size_t Audio::weight_bytes() const {
+    std::error_code ec;
+    size_t          bytes = (size_t) std::filesystem::file_size(d->dit_path, ec);
+    bytes += (size_t) std::filesystem::file_size(d->decoder_path, ec);
+    // window activations and the decoder's working set
+    return bytes + ((size_t) 1200 << 20);
 }
 
 bool Audio::load_translator(const std::string & path) {
@@ -126,15 +194,17 @@ std::vector<float> Audio::project(const std::vector<float> & latent, std::vector
 }
 
 std::string Audio::device() const {
-    return d->loaded ? ggml_backend_name(d->dit.backends.backend) : "";
+    return d->loaded ? ggml_backend_name(d->dit.backends.backend) : d->device.empty() ? "auto (not loaded)" : d->device + " (not loaded)";
 }
 
 std::string Audio::decoder_device() const {
-    return d->loaded ? ggml_backend_name(d->decoder.backends.backend) : "";
+    return d->loaded ? ggml_backend_name(d->decoder.backends.backend) : d->decoder_device.empty() ? device() : d->decoder_device + " (not loaded)";
 }
 
 std::vector<float> Audio::denoise(const DitJob & job) {
     std::lock_guard<std::mutex> lock(d->mutex);
+    std::string                 err;
+    if (!d->ensure_locked(*this, &err)) throw std::runtime_error(err);
     DitRequest                  r;
     r.prompt       = encode_cached(&d->dit, d->dit.prompt, d->dit.prompt_embed, d->prompts, job.prompt_ids);
     r.lyric        = encode_cached(&d->dit, d->dit.lyric, d->dit.lyric_embed, d->lyrics, job.lyric_ids);
@@ -158,6 +228,8 @@ std::vector<float> Audio::denoise(const DitJob & job) {
 
 std::vector<float> Audio::decode(const std::vector<float> & latent, int frames, int64_t start_sample, bool first_piece) {
     std::lock_guard<std::mutex> lock(d->mutex);
+    std::string                 err;
+    if (!d->ensure_locked(*this, &err)) throw std::runtime_error(err);
     const double       conv = d->decoder.seconds_graph, istft = d->decoder.seconds_istft;
     std::vector<float> pcm  = audio_decoder_decode(&d->decoder, latent.data(), frames, start_sample, first_piece);
     fprintf(stderr, "[flash] decoded %.1f s of audio: convs %.1f s, istft %.1f s\n", (double) pcm.size() / 2 / SAMPLE_RATE,

@@ -15,8 +15,10 @@
 #include "ggml-backend.h"
 #include "gguf-weights.h"
 #include "timer.h"
+#include "../../server/memory.h"
 
 #include <cassert>
+#include <cstdlib>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -175,6 +177,18 @@ static size_t gpu_free(ModelStore * s) {
     size_t free_b = 0, total_b = 0;
     ggml_backend_dev_memory(s->gpu_dev, &free_b, &total_b);
     return free_b;
+}
+
+// caller holds s->mtx, the other engines in runo-server drop their idle models when k would not fit beside them
+static void room_from_others(ModelStore * s, const ModelKey & k) {
+    std::error_code ec;
+    size_t          need = (size_t) std::filesystem::file_size(k.path, ec);
+    if (ec) return;
+    auto kb = s->known_bytes.find(k);
+    if (kb != s->known_bytes.end()) need = kb->second;
+    else if (k.kind == MODEL_COND_ENC || k.kind == MODEL_FSQ_TOK || k.kind == MODEL_FSQ_DETOK) need = (std::min)(need, (size_t) 1024 * 1024 * 1024);
+    const char * dev = getenv("GGML_BACKEND");
+    runo::memory_make_room("ace", need + s->reserve[k.kind] + ((size_t) 512 << 20), dev ? dev : "");
 }
 
 // caller holds s->mtx, evicts idle lru modules until k fits the budget and the gpu has its weights plus working mem free
@@ -458,6 +472,7 @@ Qwen3LM * store_require_lm(ModelStore * s, const ModelKey & k) {
     } else if (s->policy == EVICT_BUDGET) {
         make_room(s, k, false);
     }
+    room_from_others(s, k);
     Timer     t;
     Qwen3LM * m = new Qwen3LM();
     if (!qw3lm_load(m, k.path.c_str(), k.max_seq, k.n_kv_sets)) {
@@ -482,6 +497,7 @@ Qwen3GGML * store_require_text_enc(ModelStore * s, const ModelKey & k) {
     } else if (s->policy == EVICT_BUDGET) {
         make_room(s, k, false);
     }
+    room_from_others(s, k);
     Timer       t;
     Qwen3GGML * m = new Qwen3GGML();
     if (!qwen3_load_text_encoder(m, k.path.c_str())) {
@@ -506,6 +522,7 @@ CondGGML * store_require_cond_enc(ModelStore * s, const ModelKey & k) {
     } else if (s->policy == EVICT_BUDGET) {
         make_room(s, k, false);
     }
+    room_from_others(s, k);
     Timer      t;
     CondGGML * m = new CondGGML();
     if (!cond_ggml_load(m, k.path.c_str())) {
@@ -530,6 +547,7 @@ DiTGGML * store_require_dit(ModelStore * s, const ModelKey & k) {
     } else if (s->policy == EVICT_BUDGET) {
         make_room(s, k, false);
     }
+    room_from_others(s, k);
     Timer        t;
     DiTGGML *    m       = new DiTGGML();
     const char * adapter = k.adapter_path.empty() ? nullptr : k.adapter_path.c_str();
@@ -555,6 +573,7 @@ VAEEncoder * store_require_vae_enc(ModelStore * s, const ModelKey & k) {
     } else if (s->policy == EVICT_BUDGET) {
         make_room(s, k, false);
     }
+    room_from_others(s, k);
     Timer        t;
     VAEEncoder * m = new VAEEncoder();
     vae_enc_load(m, k.path.c_str());  // exit(1) on failure, returns void
@@ -576,6 +595,7 @@ VAEGGML * store_require_vae_dec(ModelStore * s, const ModelKey & k) {
     } else if (s->policy == EVICT_BUDGET) {
         make_room(s, k, false);
     }
+    room_from_others(s, k);
     Timer     t;
     VAEGGML * m = new VAEGGML();
     vae_ggml_load(m, k.path.c_str());  // exit(1) on failure, returns void
@@ -597,6 +617,7 @@ TokGGML * store_require_fsq_tok(ModelStore * s, const ModelKey & k) {
     } else if (s->policy == EVICT_BUDGET) {
         make_room(s, k, false);
     }
+    room_from_others(s, k);
     Timer     t;
     TokGGML * m = new TokGGML();
     if (!tok_ggml_load(m, k.path.c_str())) {
@@ -621,6 +642,7 @@ DetokGGML * store_require_fsq_detok(ModelStore * s, const ModelKey & k) {
     } else if (s->policy == EVICT_BUDGET) {
         make_room(s, k, false);
     }
+    room_from_others(s, k);
     Timer       t;
     DetokGGML * m = new DetokGGML();
     if (!detok_ggml_load(m, k.path.c_str())) {
@@ -645,6 +667,7 @@ BSRModel * store_require_sep(ModelStore * s, const ModelKey & k) {
     } else if (s->policy == EVICT_BUDGET) {
         make_room(s, k, false);
     }
+    room_from_others(s, k);
     Timer      t;
     BSRModel * m = new BSRModel();
     if (!bsr_load(m, k.path.c_str())) {

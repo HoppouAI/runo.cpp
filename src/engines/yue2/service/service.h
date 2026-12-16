@@ -11,6 +11,8 @@
 
 #include "json/json.hpp"
 
+#include <atomic>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -71,6 +73,8 @@ class Service {
 
     const ServiceOptions & options() const { return opt_; }
     std::mutex &           work_mutex() { return work_; }
+    uint64_t               uses() const { return uses_.load(); }  // goes up with every job, the idle unloader watches it
+    bool                   any_loaded() const { return lm_ || vae_ || transcriber_ || tokenizer_; }
     const sheetsage::Vocab & transcriber_vocab() const { return sheetsage_->vocab(); }  // valid after a transcribe
 
   private:
@@ -86,6 +90,7 @@ class Service {
     ServiceOptions         opt_;
     std::vector<ModelInfo> models_;
     std::mutex             work_;
+    std::atomic<uint64_t>  uses_{ 0 };
 
     std::unique_ptr<MotModel>              lm_;
     std::string                            lm_name_;

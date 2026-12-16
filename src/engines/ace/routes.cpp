@@ -41,6 +41,7 @@
 #include "vae.h"
 #include "version.h"
 #include "yyjson.h"
+#include "../../server/memory.h"
 
 // suppress warnings in third-party headers
 #ifdef __GNUC__
@@ -2494,6 +2495,8 @@ int start(int argc, char ** argv, runo::Routes & svr) {
             have_understand ? " /understand" : "");
     fprintf(stderr, "[Server] Models: %zu LM, %zu Text-Enc, %zu DiT, %zu VAE, %zu Adapter\n", reg.lm.size(),
             reg.text_enc.size(), reg.dit.size(), reg.vae.size(), reg.adapters.size());
+    // other engines in runo-server can ask for the modules no job is holding
+    runo::memory_register("ace", [] { return g_store ? (size_t) store_unload_idle(g_store, 0.001) : (size_t) 0; });
     if (g_idle_unload > 0) {
         fprintf(stderr, "[Server] Idle unload after %d s\n", g_idle_unload);
         g_idle_unloader = std::thread([] {
@@ -2507,6 +2510,7 @@ int start(int argc, char ** argv, runo::Routes & svr) {
 }
 
 void stop() {
+    runo::memory_unregister("ace");
     // finishes the current job, discards pending ones
     {
         std::lock_guard<std::mutex> lock(mtx_work);

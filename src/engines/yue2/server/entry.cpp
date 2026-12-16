@@ -1,7 +1,11 @@
 #include "common/log.h"
 #include "server/handlers.h"
+#include "../../../server/memory.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <thread>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -17,6 +21,18 @@ namespace yue2::server {
 namespace {
 
 std::unique_ptr<ServerState> g_state;
+std::thread                  g_idler;
+std::atomic<bool>            g_quit{ false };
+
+// for other engines: everything goes unless a job holds the service
+size_t release_idle() {
+    std::unique_lock<std::mutex> lock(g_state->service.work_mutex(), std::try_to_lock);
+    if (!lock.owns_lock() || !g_state->service.any_loaded()) return 0;
+    const size_t before = runo::memory_free(g_state->service.options().device);
+    g_state->service.unload_all();
+    const size_t after = runo::memory_free(g_state->service.options().device);
+    return after > before ? after - before : 1;
+}
 
 void usage() {
     fprintf(stderr,
@@ -27,6 +43,7 @@ void usage() {
             "  --model <file>          Explicit gguf path, repeatable (any kind)\n"
             "  --preload               Load every model at startup instead of on first use\n"
             "  --keep-loaded           Never evict a model to make room for another one\n"
+            "  --idle-unload <sec>     Unload every model after this long without a job (default 0, never)\n"
             "  --max-jobs <n>          Results kept in memory (default 32)\n"
             "Runtime:\n"
             "  --device <name>         cpu, Vulkan0, CUDA0... (default: best gpu, vulkan first)\n"
@@ -69,7 +86,29 @@ int start(int argc, char ** argv, runo::Routes & svr) {
         LOG_ERROR("no gguf models found");
         return 1;
     }
-    if (args.has("--preload")) st.service.preload("");
+    if (args.has("--preload") || args.has("--prewarm")) st.service.preload("");
+    runo::memory_register("yue2", [] { return release_idle(); });
+    const int idle = args.get_int("--idle-unload", 0);
+    if (idle > 0) {
+        g_quit  = false;
+        g_idler = std::thread([idle] {
+            uint64_t seen  = g_state->service.uses();
+            auto     quiet = std::chrono::steady_clock::now();
+            while (!g_quit) {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                const uint64_t uses = g_state->service.uses();
+                if (uses != seen) {
+                    seen  = uses;
+                    quiet = std::chrono::steady_clock::now();
+                    continue;
+                }
+                if (std::chrono::steady_clock::now() - quiet < std::chrono::seconds(idle)) continue;
+                // a job still running counts as use, the try lock inside skips it
+                if (g_state->service.any_loaded() && release_idle()) LOG_INFO("idle for %d s, models unloaded", idle);
+                quiet = std::chrono::steady_clock::now();
+            }
+        });
+    }
     register_routes(svr, st);
     LOG_INFO("yue2 %s ready", st.version.c_str());
     return 0;
@@ -77,6 +116,9 @@ int start(int argc, char ** argv, runo::Routes & svr) {
 
 void stop() {
     if (!g_state) return;
+    runo::memory_unregister("yue2");
+    g_quit = true;
+    if (g_idler.joinable()) g_idler.join();
     log_set_sink(nullptr, nullptr);
     g_state->jobs.stop();
     g_state.reset();

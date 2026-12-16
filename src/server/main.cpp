@@ -1,5 +1,6 @@
 // runo-server: every Runo engine in one process on one port, each one under its own prefix
 #include "logs.h"
+#include "memory.h"
 #include "routes.h"
 #include "version.h"
 
@@ -379,6 +380,13 @@ int main(int argc, char ** argv) {
 
     svr.Get("/health", [](const httplib::Request &, httplib::Response & res) { json_reply(res, 200, { { "status", "ok" } }); });
     svr.Get("/logs", runo::logs_handler);
+    // every engine drops the models no job is using, the next song loads them again
+    svr.Post("/memory/free", [](const httplib::Request &, httplib::Response & res) {
+        const size_t before = runo::memory_free();
+        runo::memory_make_room("", SIZE_MAX);
+        const size_t after = runo::memory_free();
+        json_reply(res, 200, { { "freed_mb", after > before ? (after - before) >> 20 : 0 }, { "free_mb", after >> 20 } });
+    });
     svr.Get("/engines", [&](const httplib::Request &, httplib::Response & res) {
         json list = json::array();
         for (auto & e : g_engines) list.push_back(engine_json(e));

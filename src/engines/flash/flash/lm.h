@@ -58,6 +58,12 @@ class Lm {
     Lm();
     ~Lm();
     bool load(const LmOptions & opts, std::string * err);
+    bool             loaded() const;
+    bool             ensure(std::string * err);  // loads the weights again after unload
+    void             unload();                   // drops the weights, tokenizing still works
+    size_t           weight_bytes() const;       // rough vram the weights, kv and buffers take
+    bool             on_gpu() const;
+    std::function<void(size_t bytes)> before_load;  // runs before the weights load, the owner makes room
     std::vector<int> tokenize(const std::string & text) const;
     std::string      detokenize(const std::vector<int> & ids) const;
     int              token_id(const std::string & token) const;

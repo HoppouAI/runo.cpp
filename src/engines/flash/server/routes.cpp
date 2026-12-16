@@ -6,6 +6,7 @@
 #include "flash/master.h"
 #include "flash/song.h"
 #include "server/jobs.h"
+#include "../../../server/memory.h"
 #include "../../../server/routes.h"
 
 #include <httplib.h>
@@ -23,6 +24,7 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using json = nlohmann::json;
@@ -111,6 +113,18 @@ std::string pick_lm(const std::filesystem::path & dir, const std::string & bits)
     return "";
 }
 
+// keep holds everything once loaded, fit loads on demand and drops the other model only when it would not fit, low holds one big model at a time
+struct Residency {
+    std::string            mode = "fit";
+    int                    idle = 0;  // seconds without a job before everything unloads, 0 never
+    std::string            device;
+    std::mutex             job;  // held while a job uses the models, other engines only take memory when it is free
+    std::atomic<long long> last_used{ 0 };
+    std::atomic<bool>      overlap{ true };
+    std::atomic<bool>      quit{ false };
+    std::thread            idler;
+};
+
 struct State {
     Lm                      lm;
     Audio                   audio;
@@ -120,7 +134,52 @@ struct State {
     Models                  models;
     std::filesystem::path   loras;
     std::string             version = "0.1.0";
+    Residency               mem;
 };
+
+long long now_seconds() {
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+size_t gpu_bytes(const State & st, bool lm, bool audio) {
+    size_t need = 0;
+    if (lm && !st.lm.loaded() && st.lm.on_gpu()) need += st.lm.weight_bytes();
+    if (audio && !st.audio.loaded()) need += st.audio.weight_bytes();
+    return need;
+}
+
+// called right before the lm or the dit loads
+void make_room(State & st, bool for_lm, size_t need) {
+    fprintf(stderr, "[flash] loading the %s needs about %.0f MB, %.0f MB free on %s\n", for_lm ? "language model" : "dit and decoder", (double) need / 1048576.0,
+            (double) runo::memory_free(st.mem.device) / 1048576.0, st.mem.device.empty() ? "the first gpu" : st.mem.device.c_str());
+    if (st.mem.mode != "keep" && (st.mem.mode == "low" || (!st.mem.overlap && runo::memory_free(st.mem.device) < need))) {
+        if (for_lm) st.audio.unload();
+        else if (st.lm.on_gpu()) st.lm.unload();
+    }
+    if (!runo::memory_make_room("flash", need, st.mem.device))
+        fprintf(stderr, "[flash] only %.0f MB free for %.0f MB of %s, it may spill into system memory\n", (double) runo::memory_free(st.mem.device) / 1048576.0,
+                (double) need / 1048576.0, for_lm ? "language model" : "dit and decoder");
+}
+
+// for other engines: drops whatever is loaded unless a job is using it
+size_t release_idle(State & st) {
+    std::unique_lock<std::mutex> lock(st.mem.job, std::try_to_lock);
+    if (!lock.owns_lock()) return 0;
+    const size_t held = (st.lm.loaded() && st.lm.on_gpu() ? st.lm.weight_bytes() : 0) + (st.audio.loaded() && st.audio.can_unload() ? st.audio.weight_bytes() : 0);
+    st.lm.unload();
+    st.audio.unload();
+    return held;
+}
+
+std::function<void(Job &)> guarded(State & st, std::function<void(Job &)> fn) {
+    return [&st, fn](Job & jb) {
+        std::lock_guard<std::mutex> lock(st.mem.job);
+        st.mem.last_used = now_seconds();
+        fn(jb);
+        st.mem.last_used = now_seconds();
+        st.mem.overlap   = true;
+    };
+}
 
 struct LoraPick {
     std::string name, path;
@@ -304,6 +363,11 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora) {
     try {
         auto started = std::chrono::steady_clock::now();
         std::string err;
+        // the dit renders beside the lm only when both fit, otherwise the lm finishes and steps aside first
+        const bool both = st.mem.mode == "keep" || (st.mem.mode == "fit" && runo::memory_make_room("flash", gpu_bytes(st, true, req.render), st.mem.device));
+        req.overlap     = both;
+        st.mem.overlap  = both;
+        if (!both) fprintf(stderr, "[flash] %s mode, the dit loads after the language model is done\n", st.mem.mode.c_str());
         if (!st.lm.use_lora(lora.path, lora.scale, &err)) throw std::runtime_error(err);
         SongResult out = st.engine->run(req, cb);
         if (req.stream && !buffer.empty()) job.add_chunk(wav16(buffer.data(), buffer.size() / 2), (double) (buffer.size() / 2) / SAMPLE_RATE);
@@ -376,7 +440,7 @@ void register_routes(runo::Routes & svr, State & st) {
             return json_error(res, 400, e.what());
         }
         auto job = st.jobs.create("synth");
-        st.jobs.push(job, [&st, song, lora](Job & jb) { run_song(st, jb, song, lora); });
+        st.jobs.push(job, guarded(st, [&st, song, lora](Job & jb) { run_song(st, jb, song, lora); }));
         res.set_content(json({ { "id", job->id } }).dump(), "application/json");
     });
     // experiments: sample straight from a full prompt, text or music tokens
@@ -395,7 +459,7 @@ void register_routes(runo::Routes & svr, State & st) {
             return json_error(res, 400, e.what());
         }
         auto job = st.jobs.create("raw");
-        st.jobs.push(job, [&st, body, lora](Job & jb) {
+        st.jobs.push(job, guarded(st, [&st, body, lora](Job & jb) {
             try {
                 std::string err;
                 if (!st.lm.use_lora(lora.path, lora.scale, &err)) throw std::runtime_error(err);
@@ -434,7 +498,7 @@ void register_routes(runo::Routes & svr, State & st) {
             } catch (const std::exception & e) {
                 jb.fail(e.what());
             }
-        });
+        }));
         res.set_content(json({ { "id", job->id } }).dump(), "application/json");
     });
     // codes to plan: body {codes, lyrics?, window?, captions?, seed?}, the job result is the plan flash finds most likely
@@ -457,7 +521,7 @@ void register_routes(runo::Routes & svr, State & st) {
             return json_error(res, 400, e.what());
         }
         auto job = st.jobs.create("describe");
-        st.jobs.push(job, [&st, dr, lora](Job & jb) {
+        st.jobs.push(job, guarded(st, [&st, dr, lora](Job & jb) {
             try {
                 std::string err;
                 if (!st.lm.use_lora(lora.path, lora.scale, &err)) throw std::runtime_error(err);
@@ -472,7 +536,7 @@ void register_routes(runo::Routes & svr, State & st) {
                 fprintf(stderr, "[describe] failed: %s\n", e.what());
                 jb.fail(jb.cancel.load() ? "cancelled" : e.what());
             }
-        });
+        }));
         res.set_content(json({ { "id", job->id } }).dump(), "application/json");
     });
     // experiments: mean log probability of the codes after each prompt, body {prompts: [...], codes: [...]}
@@ -480,7 +544,7 @@ void register_routes(runo::Routes & svr, State & st) {
         json body = json::parse(req.body, nullptr, false);
         if (body.is_discarded() || !body.contains("prompts") || !body.contains("codes")) return json_error(res, 400, "prompts and codes are required");
         auto job = st.jobs.create("score");
-        st.jobs.push(job, [&st, body](Job & jb) {
+        st.jobs.push(job, guarded(st, [&st, body](Job & jb) {
             try {
                 std::string err;
                 if (!st.lm.use_lora("", 0.0f, &err)) throw std::runtime_error(err);
@@ -501,7 +565,7 @@ void register_routes(runo::Routes & svr, State & st) {
             } catch (const std::exception & e) {
                 jb.fail(e.what());
             }
-        });
+        }));
         res.set_content(json({ { "id", job->id } }).dump(), "application/json");
     });
     svr.Get("/job", [&st](const httplib::Request & req, httplib::Response & res) {
@@ -564,6 +628,11 @@ void register_routes(runo::Routes & svr, State & st) {
         res.set_content(json{ { "codes", codes }, { "frames", codes.size() } }.dump(), "application/json");
     });
     svr.Get("/health", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
+    // frees the lm, dit and decoder now unless a job is using them, the next song loads them again
+    svr.Post("/unload", [&st](const httplib::Request &, httplib::Response & res) {
+        const size_t freed = release_idle(st);
+        res.set_content(json({ { "freed_mb", freed >> 20 }, { "lm_loaded", st.lm.loaded() }, { "dit_loaded", st.audio.loaded() } }).dump(), "application/json");
+    });
     svr.Get("/props", [&st](const httplib::Request &, httplib::Response & res) {
         json loras = json::array();
         std::error_code ec;
@@ -591,6 +660,10 @@ void register_routes(runo::Routes & svr, State & st) {
             { "loops", st.models.loops },
             { "max_batch", 1 },
             { "pending", st.jobs.pending() },
+            { "memory", st.mem.mode },
+            { "idle_unload", st.mem.idle },
+            { "lm_loaded", st.lm.loaded() },
+            { "dit_loaded", st.audio.loaded() },
         };
         res.set_content(j.dump(), "application/json");
     });
@@ -620,7 +693,7 @@ int start(int argc, char ** argv, runo::Routes & svr) {
     if (flag(argc, argv, "--help") || arg(argc, argv, "--models").empty()) {
         fprintf(stderr,
                 "flash-server: ACE Music v1 Flash over HTTP\n\n"
-                "Usage: flash-server --models <gguf dir> [--bits 16|8|4] [--lm <file in the dir>] [--loras <dir>] [--loop-depth 1|2|3] [--no-drafter] [--lm-gpu-layers 999] [--audiotok-gpu-layers 999] [--audiotok-keep] [--context 24576] [--device CUDA0] [--decoder-device CUDA1] [--host 127.0.0.1] [--port 8095]\n\n"
+                "Usage: flash-server --models <gguf dir> [--bits 16|8|4] [--lm <file in the dir>] [--loras <dir>] [--loop-depth 1|2|3] [--no-drafter] [--lm-gpu-layers 999] [--audiotok-gpu-layers 999] [--audiotok-keep] [--context 24576] [--memory keep|fit|low] [--idle-unload <sec>] [--prewarm] [--device CUDA0] [--decoder-device CUDA1] [--host 127.0.0.1] [--port 8095]\n\n"
                 "Based on ACE Music v1 Flash, https://acemusic.ai\n");
         return flag(argc, argv, "--help") ? 0 : 1;
     }
@@ -667,14 +740,50 @@ int start(int argc, char ** argv, runo::Routes & svr) {
     // 0 keeps the lm in system ram so a small card only holds the dit and decoder
     lo.gpu_layers = std::atoi(arg(argc, argv, "--lm-gpu-layers", "999").c_str());
     lo.context    = std::max(2048, std::atoi(arg(argc, argv, "--context", "24576").c_str()));
+    st.mem.mode   = arg(argc, argv, "--memory", flag(argc, argv, "--keep-loaded") ? "keep" : "fit");
+    if (st.mem.mode != "keep" && st.mem.mode != "fit" && st.mem.mode != "low") {
+        fprintf(stderr, "flash-server: --memory must be keep, fit or low\n");
+        return 1;
+    }
+    st.mem.idle   = std::max(0, std::atoi(arg(argc, argv, "--idle-unload", "0").c_str()));
+    st.mem.device = arg(argc, argv, "--device");
     if (!st.lm.load(lo, &err)) {
         fprintf(stderr, "flash-server: %s\n", err.c_str());
         return 1;
     }
     st.models.precision = std::filesystem::path(st.models.lm).stem().string();
-    if (!st.audio.load(st.models.dit, st.models.decoder, arg(argc, argv, "--device"), &err, arg(argc, argv, "--decoder-device"))) {
+    if (!st.audio.configure(st.models.dit, st.models.decoder, arg(argc, argv, "--device"), &err, arg(argc, argv, "--decoder-device"))) {
         fprintf(stderr, "flash-server: %s\n", err.c_str());
         return 1;
+    }
+    st.lm.before_load    = [&st](size_t need) { make_room(st, true, need); };
+    st.audio.before_load = [&st](size_t need) { make_room(st, false, need); };
+    // a second gpu for the decoder cannot be split again later, so that setup loads up front and stays
+    const bool prewarm = flag(argc, argv, "--prewarm") || !arg(argc, argv, "--decoder-device").empty();
+    if (prewarm) {
+        std::lock_guard<std::mutex> lock(st.mem.job);
+        if (!st.lm.ensure(&err)) {
+            fprintf(stderr, "flash-server: %s\n", err.c_str());
+            return 1;
+        }
+        // low mode only warms the lm, the first song needs it first
+        if (st.mem.mode != "low" && (st.mem.mode == "keep" || runo::memory_free(st.mem.device) >= st.audio.weight_bytes() || !arg(argc, argv, "--decoder-device").empty())) {
+            if (!st.audio.ensure(&err)) {
+                fprintf(stderr, "flash-server: %s\n", err.c_str());
+                return 1;
+            }
+        }
+    }
+    st.mem.last_used = now_seconds();
+    runo::memory_register("flash", [&st] { return release_idle(st); });
+    if (st.mem.idle > 0) {
+        st.mem.idler = std::thread([&st] {
+            while (!st.mem.quit) {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                if ((st.lm.loaded() || st.audio.loaded()) && now_seconds() - st.mem.last_used >= st.mem.idle && release_idle(st))
+                    fprintf(stderr, "[flash] idle for %d s, models unloaded\n", st.mem.idle);
+            }
+        });
     }
     if (std::filesystem::exists(dir / "translator.gguf") && !st.audio.load_translator((dir / "translator.gguf").string())) {
         fprintf(stderr, "flash-server: translator.gguf could not be loaded, continuing without it\n");
@@ -702,6 +811,9 @@ int start(int argc, char ** argv, runo::Routes & svr) {
 
 void stop() {
     if (!g_state) return;
+    runo::memory_unregister("flash");
+    g_state->mem.quit = true;
+    if (g_state->mem.idler.joinable()) g_state->mem.idler.join();
     g_state->jobs.stop();
     g_state.reset();
 }

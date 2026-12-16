@@ -3,6 +3,7 @@
 #include "common/backend.h"
 #include "common/gguf_file.h"
 #include "common/log.h"
+#include "../../../server/memory.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -156,10 +157,13 @@ void Service::rebuild_pipeline() {
 // evicts the other big model when the incoming one plus its working set would not fit in vram
 void Service::make_room(size_t need_bytes, const std::string & keep_kind) {
     release_scratch();
-    if (opt_.keep_loaded || !backend().has_gpu()) return;
+    if (!backend().has_gpu()) return;
     size_t free_bytes = 0, total_bytes = 0;
     backend_memory(&free_bytes, &total_bytes);
     if (free_bytes >= need_bytes) return;
+    // other engines in the process drop their idle models first, ours only go when that was not enough
+    if (runo::memory_make_room("yue2", need_bytes, opt_.device) || opt_.keep_loaded) return;
+    backend_memory(&free_bytes, &total_bytes);
     if (keep_kind != "tokenizer" && tokenizer_) {
         LOG_INFO("evicting the audio tokenizer to make room (%.1f GiB free, %.1f GiB needed)", free_bytes / 1073741824.0, need_bytes / 1073741824.0);
         tokenizer_.reset();
@@ -180,6 +184,7 @@ void Service::make_room(size_t need_bytes, const std::string & keep_kind) {
 }
 
 bool Service::ensure_lm(const std::string & name, std::string * err) {
+    uses_++;
     const ModelInfo * info = find("lm", name);
     if (!info) {
         if (err) *err = name.empty() ? "no YuE2 model available" : "unknown model '" + name + "'";
@@ -202,6 +207,7 @@ bool Service::ensure_lm(const std::string & name, std::string * err) {
 }
 
 bool Service::ensure_vae(bool encoder, const std::string & name, std::string * err) {
+    uses_++;
     const ModelInfo * info = find("vae", name.empty() ? vae_name_ : name);
     if (!info && name.empty()) info = find("vae", "");
     if (!info) {
@@ -226,6 +232,7 @@ bool Service::ensure_vae(bool encoder, const std::string & name, std::string * e
 }
 
 bool Service::ensure_transcriber(const std::string & name, std::string * err) {
+    uses_++;
     if (transcriber_ && (name.empty() || name == transcriber_name_)) return true;
     const ModelInfo * info = find("transcriber", name);
     if (!info) {
@@ -248,6 +255,7 @@ bool Service::ensure_transcriber(const std::string & name, std::string * err) {
 }
 
 bool Service::ensure_tokenizer(const std::string & name, std::string * err) {
+    uses_++;
     if (tokenizer_ && (name.empty() || name == tokenizer_name_)) return true;
     const ModelInfo * info = find("tokenizer", name);
     if (!info) {

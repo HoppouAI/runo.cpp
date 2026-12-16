@@ -53,6 +53,7 @@ struct SongRequest {
     int         steps   = 15;
     int         redo    = 16;
     bool        stream  = true;
+    bool        overlap = true;   // the dit may render while the lm still writes, off when both do not fit at once
     bool        master  = false;
     bool        music   = true;
     bool        render  = true;   // false returns the music tokens without making audio
