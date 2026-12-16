@@ -127,6 +127,7 @@ add_library(runo-flash STATIC
     ${FLASH_DIR}/flash/audio.cpp
     ${FLASH_DIR}/flash/audiotok.cpp
     ${FLASH_DIR}/flash/song.cpp
+    ${FLASH_DIR}/flash/describe.cpp
     ${FLASH_DIR}/flash/master.cpp
     ${FLASH_DIR}/server/jobs.cpp
     ${FLASH_DIR}/server/routes.cpp)

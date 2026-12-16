@@ -1,6 +1,7 @@
 // flash-server: HTTP server for ACE Music v1 Flash songs, same job api shape as yue2-server
 #include "flash/audio.h"
 #include "flash/audiotok.h"
+#include "flash/describe.h"
 #include "flash/lm.h"
 #include "flash/master.h"
 #include "flash/song.h"
@@ -430,6 +431,73 @@ void register_routes(runo::Routes & svr, State & st) {
                 SampleResult out = st.lm.sample(r, st.lm.tokenize(body["prompt"].get<std::string>()), on_token, [&jb] { return jb.cancel.load(); });
                 json result = { { "text", text }, { "tokens", produced }, { "codes", codes }, { "stopped", out.end == SampleEnd::Stop } };
                 jb.finish(safe_dump(result, "raw result"), "application/json");
+            } catch (const std::exception & e) {
+                jb.fail(e.what());
+            }
+        });
+        res.set_content(json({ { "id", job->id } }).dump(), "application/json");
+    });
+    // codes to plan: body {codes, lyrics?, window?, captions?, seed?}, the job result is the plan flash finds most likely
+    svr.Post("/describe", [&st](const httplib::Request & req, httplib::Response & res) {
+        json body = json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object()) return json_error(res, 400, "the request is not json");
+        if (!body.contains("codes") || !body["codes"].is_array() || body["codes"].size() < 50) return json_error(res, 400, "codes must hold at least 50 music tokens");
+        DescribeRequest dr;
+        LoraPick        lora;
+        try {
+            for (auto & v : body["codes"]) dr.codes.push_back(v.get<int>());
+            dr.lyrics   = body.value("lyrics", std::string());
+            dr.window   = std::clamp(body.value("window", 40.0), 4.0, 240.0);
+            dr.captions = std::clamp(body.value("captions", 4), 1, 12);
+            dr.lean     = std::clamp(body.value("lean", 2.0), 1.0, 5.0);
+            dr.seed     = body.value("seed", (uint64_t) 1234);
+            dr.user     = body.value("user", std::string("caption"));
+            lora        = pick_lora(st, body);
+        } catch (const std::exception & e) {
+            return json_error(res, 400, e.what());
+        }
+        auto job = st.jobs.create("describe");
+        st.jobs.push(job, [&st, dr, lora](Job & jb) {
+            try {
+                std::string err;
+                if (!st.lm.use_lora(lora.path, lora.scale, &err)) throw std::runtime_error(err);
+                DescribeResult out = describe(st.lm, dr, [&jb](const std::string & stage, int done, int total) { jb.set_progress(stage, done, total); }, [&jb] { return jb.cancel.load(); });
+                json meta  = json::object();
+                for (auto & [k, v] : out.metadata) meta[k] = v;
+                json tried = json::array();
+                for (auto & t : out.tried) tried.push_back({ { "field", t.field }, { "value", t.value }, { "score", t.score } });
+                json result = { { "plan", out.plan }, { "metadata", meta }, { "score", out.score }, { "passes", out.passes }, { "seconds", out.seconds }, { "tried", tried } };
+                jb.finish(safe_dump(result, "describe result"), "application/json");
+            } catch (const std::exception & e) {
+                fprintf(stderr, "[describe] failed: %s\n", e.what());
+                jb.fail(jb.cancel.load() ? "cancelled" : e.what());
+            }
+        });
+        res.set_content(json({ { "id", job->id } }).dump(), "application/json");
+    });
+    // experiments: mean log probability of the codes after each prompt, body {prompts: [...], codes: [...]}
+    svr.Post("/score", [&st](const httplib::Request & req, httplib::Response & res) {
+        json body = json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.contains("prompts") || !body.contains("codes")) return json_error(res, 400, "prompts and codes are required");
+        auto job = st.jobs.create("score");
+        st.jobs.push(job, [&st, body](Job & jb) {
+            try {
+                std::string err;
+                if (!st.lm.use_lora("", 0.0f, &err)) throw std::runtime_error(err);
+                const int        first = st.lm.token_id("<|00000|>"), last = st.lm.token_id("<|32767|>");
+                std::vector<int> codes;
+                for (auto & v : body["codes"]) codes.push_back(first + std::clamp(v.get<int>(), 0, 32767));
+                json scores = json::array();
+                for (auto & p : body["prompts"]) {
+                    std::vector<int> ids  = st.lm.tokenize(p.get<std::string>());
+                    const size_t     from = ids.size();
+                    ids.insert(ids.end(), codes.begin(), codes.end());
+                    const std::vector<float> lp = st.lm.score(ids, from, first, last, [&jb] { return jb.cancel.load(); });
+                    double sum = 0;
+                    for (float v : lp) sum += v;
+                    scores.push_back(lp.empty() ? 0.0 : sum / (double) lp.size());
+                }
+                jb.finish(json({ { "scores", scores } }).dump(), "application/json");
             } catch (const std::exception & e) {
                 jb.fail(e.what());
             }

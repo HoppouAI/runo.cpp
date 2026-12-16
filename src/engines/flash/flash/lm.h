@@ -70,6 +70,8 @@ class Lm {
     void             hide_reference(const ReferenceHide & h);  // applies to the next sample call
     long long        hidden_cells();  // attention mask cells hidden since the last call
     SampleResult     sample(const Recipe & r, const std::vector<int> & ids, const TokenFn & on_token, const CancelFn & cancelled, const std::vector<Lane> & lanes = {});
+    // log probability of every token from `from` on, normalized over first..last only (first -1 is the whole vocab), empty when cancelled or failed
+    std::vector<float> score(const std::vector<int> & ids, size_t from, int first, int last, const CancelFn & cancelled = {});
 
   private:
     struct Impl;

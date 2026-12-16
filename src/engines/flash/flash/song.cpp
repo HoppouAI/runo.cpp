@@ -1146,4 +1146,20 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
     return result;
 }
 
+std::string plan_caption(const std::string & caption) {
+    return yaml_caption(caption);
+}
+
+std::map<std::string, std::string> read_plan(const std::string & plan) {
+    return parse_plan(plan);
+}
+
+std::string chat_prompt(const std::string & user) {
+    return build_chat_prompt(user);
+}
+
+std::string user_lyrics(const std::string & lyrics) {
+    return prepare_user_prompt("-", lyrics).substr(strlen("# Caption\n-\n\n"));
+}
+
 }  // namespace flash

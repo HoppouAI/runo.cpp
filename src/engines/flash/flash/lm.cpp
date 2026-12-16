@@ -1038,6 +1038,55 @@ void Lm::hide_reference(const ReferenceHide & h) {
     d->hide = h;
 }
 
+std::vector<float> Lm::score(const std::vector<int> & ids, size_t from, int first, int last, const CancelFn & cancelled) {
+    std::vector<float> out;
+    if (first < 0) first = 0, last = d->n_vocab - 1;
+    if (from == 0 || from >= ids.size() || last < first || last >= d->n_vocab) return out;
+    llama_memory_clear(llama_get_memory(d->context), true);
+    d->decoded.clear();
+    d->forget_lanes();
+    d->exact       = false;
+    d->draft_stale = d->speculative != nullptr;
+    llama_hide_span_set(0, 0, 0, 0, 0.0f, 0);
+    llama_set_output_range(d->context, first, last - first + 1);
+    out.reserve(ids.size() - from);
+    bool ok = true;
+    for (size_t start = 0; start < ids.size() && ok; start += d->n_batch) {
+        if (cancelled && cancelled()) {
+            ok = false;
+            break;
+        }
+        const size_t count = std::min(ids.size() - start, (size_t) d->n_batch);
+        llama_batch  batch = llama_batch_init((int) count, 0, 1);
+        std::vector<size_t> wanted;
+        for (size_t i = 0; i < count; i++) {
+            const size_t pos   = start + i;
+            const bool   keep  = pos + 1 >= from && pos + 1 < ids.size();
+            batch.token[i]     = ids[pos];
+            batch.pos[i]       = (llama_pos) pos;
+            batch.n_seq_id[i]  = 1;
+            batch.seq_id[i][0] = 0;
+            batch.logits[i]    = keep;
+            if (keep) wanted.push_back(i);
+        }
+        batch.n_tokens = (int) count;
+        ok             = llama_decode(d->context, batch) == 0;
+        llama_batch_free(batch);
+        for (size_t k = 0; ok && k < wanted.size(); k++) {
+            const float * row  = llama_get_logits_ith(d->context, (int32_t) wanted[k]);
+            const int     next = ids[start + wanted[k] + 1];
+            float         top  = row[first];
+            for (int id = first + 1; id <= last; id++) top = std::max(top, row[id]);
+            double sum = 0;
+            for (int id = first; id <= last; id++) sum += std::exp((double) row[id] - top);
+            out.push_back(next >= first && next <= last ? (float) ((double) row[next] - top - std::log(sum)) : -1e9f);
+        }
+    }
+    llama_set_output_range(d->context, 0, 0);
+    if (!ok) out.clear();
+    return out;
+}
+
 SampleResult Lm::sample(const Recipe & r, const std::vector<int> & ids_in, const TokenFn & on_token, const CancelFn & cancelled, const std::vector<Lane> & lanes_in) {
     std::vector<llama_token> ids(ids_in.begin(), ids_in.end());
     try {

@@ -95,6 +95,10 @@ struct SongCallbacks {
 std::map<std::string, StageSampling> default_sampling();
 std::string completed_abc_prefix(const std::string & text);
 std::map<std::string, std::string> score_metas(const std::string & abc);
+std::string plan_caption(const std::string & caption);  // folded the way the plans were dumped
+std::map<std::string, std::string> read_plan(const std::string & plan);
+std::string chat_prompt(const std::string & user);
+std::string user_lyrics(const std::string & lyrics);  // "# Lyric\n..." the way the user turn writes it
 
 class Engine {
   public:
