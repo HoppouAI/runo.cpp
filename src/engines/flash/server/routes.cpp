@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -118,7 +119,9 @@ struct Residency {
     std::string            mode = "fit";
     int                    idle = 0;  // seconds without a job before everything unloads, 0 never
     std::string            device;
-    std::mutex             job;  // held while a job uses the models, other engines only take memory when it is free
+    std::shared_mutex      job;  // held while a job uses the models, songs share it, other engines only take memory when it is free
+    std::shared_mutex      songs;  // songs that fit beside each other share it, one that has to swap models takes it alone
+    int                    parallel = 2;
     std::atomic<long long> last_used{ 0 };
     std::atomic<bool>      overlap{ true };
     std::atomic<bool>      quit{ false };
@@ -135,6 +138,7 @@ struct State {
     std::filesystem::path   loras;
     std::string             version = "0.1.0";
     Residency               mem;
+    std::mutex              lora_mu;
 };
 
 long long now_seconds() {
@@ -163,7 +167,7 @@ void make_room(State & st, bool for_lm, size_t need) {
 
 // for other engines: drops whatever is loaded unless a job is using it
 size_t release_idle(State & st) {
-    std::unique_lock<std::mutex> lock(st.mem.job, std::try_to_lock);
+    std::unique_lock<std::shared_mutex> lock(st.mem.job, std::try_to_lock);
     if (!lock.owns_lock()) return 0;
     const size_t held = (st.lm.loaded() && st.lm.on_gpu() ? st.lm.weight_bytes() : 0) + (st.audio.loaded() && st.audio.can_unload() ? st.audio.weight_bytes() : 0);
     st.lm.unload();
@@ -171,9 +175,12 @@ size_t release_idle(State & st) {
     return held;
 }
 
-std::function<void(Job &)> guarded(State & st, std::function<void(Job &)> fn) {
-    return [&st, fn](Job & jb) {
-        std::lock_guard<std::mutex> lock(st.mem.job);
+std::function<void(Job &)> guarded(State & st, std::function<void(Job &)> fn, bool shared = false) {
+    return [&st, fn, shared](Job & jb) {
+        std::shared_lock<std::shared_mutex> some(st.mem.job, std::defer_lock);
+        std::unique_lock<std::shared_mutex> all(st.mem.job, std::defer_lock);
+        if (shared) some.lock();
+        else all.lock();
         st.mem.last_used = now_seconds();
         fn(jb);
         st.mem.last_used = now_seconds();
@@ -365,10 +372,24 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora) {
         std::string err;
         // the dit renders beside the lm only when both fit, otherwise the lm finishes and steps aside first
         const bool both = st.mem.mode == "keep" || (st.mem.mode == "fit" && runo::memory_make_room("flash", gpu_bytes(st, true, req.render), st.mem.device));
+        // songs that swap models cannot run beside another one, they wait for it and go alone
+        std::shared_lock<std::shared_mutex> beside(st.mem.songs, std::defer_lock);
+        std::unique_lock<std::shared_mutex> alone(st.mem.songs, std::defer_lock);
+        if (both) beside.lock();
+        else alone.lock();
         req.overlap     = both;
         st.mem.overlap  = both;
         if (!both) fprintf(stderr, "[flash] %s mode, the dit loads after the language model is done\n", st.mem.mode.c_str());
-        if (!st.lm.use_lora(lora.path, lora.scale, &err)) throw std::runtime_error(err);
+        {
+            std::lock_guard<std::mutex> lock(st.lora_mu);
+            if (!st.lm.use_lora(lora.path, lora.scale, &err)) throw std::runtime_error(err);
+        }
+        struct Seat {
+            Lm & lm;
+            int  slot;
+            ~Seat() { lm.give_slot(slot); }
+        } seat{ st.lm, st.lm.take_slot() };
+        req.slot = seat.slot;
         SongResult out = st.engine->run(req, cb);
         if (req.stream && !buffer.empty()) job.add_chunk(wav16(buffer.data(), buffer.size() / 2), (double) (buffer.size() / 2) / SAMPLE_RATE);
         double gain = 1.0;
@@ -440,7 +461,9 @@ void register_routes(runo::Routes & svr, State & st) {
             return json_error(res, 400, e.what());
         }
         auto job = st.jobs.create("synth");
-        st.jobs.push(job, guarded(st, [&st, song, lora](Job & jb) { run_song(st, jb, song, lora); }));
+        // songs with the same lora run together and share the lm's decodes, low mode keeps them one at a time
+        const std::string group = st.mem.parallel > 1 && st.mem.mode != "low" ? "synth|" + lora.path + "|" + std::to_string(lora.scale) : "";
+        st.jobs.push(job, guarded(st, [&st, song, lora](Job & jb) { run_song(st, jb, song, lora); }, !group.empty()), group);
         res.set_content(json({ { "id", job->id } }).dump(), "application/json");
     });
     // experiments: sample straight from a full prompt, text or music tokens
@@ -659,6 +682,7 @@ void register_routes(runo::Routes & svr, State & st) {
             { "audiotok_version", st.audiotok.version() },
             { "loops", st.models.loops },
             { "max_batch", 1 },
+            { "parallel", st.mem.mode == "low" ? 1 : st.mem.parallel },
             { "pending", st.jobs.pending() },
             { "memory", st.mem.mode },
             { "idle_unload", st.mem.idle },
@@ -693,7 +717,7 @@ int start(int argc, char ** argv, runo::Routes & svr) {
     if (flag(argc, argv, "--help") || arg(argc, argv, "--models").empty()) {
         fprintf(stderr,
                 "flash-server: ACE Music v1 Flash over HTTP\n\n"
-                "Usage: flash-server --models <gguf dir> [--bits 16|8|4] [--lm <file in the dir>] [--loras <dir>] [--loop-depth 1|2|3] [--no-drafter] [--lm-gpu-layers 999] [--audiotok-gpu-layers 999] [--audiotok-keep] [--context 24576] [--memory keep|fit|low] [--idle-unload <sec>] [--prewarm] [--device CUDA0] [--decoder-device CUDA1] [--host 127.0.0.1] [--port 8095]\n\n"
+                "Usage: flash-server --models <gguf dir> [--bits 16|8|4] [--lm <file in the dir>] [--loras <dir>] [--loop-depth 1|2|3] [--no-drafter] [--lm-gpu-layers 999] [--audiotok-gpu-layers 999] [--audiotok-keep] [--context 24576] [--memory keep|fit|low] [--idle-unload <sec>] [--prewarm] [--parallel 2] [--device CUDA0] [--decoder-device CUDA1] [--host 127.0.0.1] [--port 8095]\n\n"
                 "Based on ACE Music v1 Flash, https://acemusic.ai\n");
         return flag(argc, argv, "--help") ? 0 : 1;
     }
@@ -747,6 +771,9 @@ int start(int argc, char ** argv, runo::Routes & svr) {
     }
     st.mem.idle   = std::max(0, std::atoi(arg(argc, argv, "--idle-unload", "0").c_str()));
     st.mem.device = arg(argc, argv, "--device");
+    st.mem.parallel = std::clamp(std::atoi(arg(argc, argv, "--parallel", "2").c_str()), 1, 8);
+    lo.slots        = st.mem.mode == "low" ? 1 : st.mem.parallel;
+    st.jobs.set_parallel(lo.slots);
     if (!st.lm.load(lo, &err)) {
         fprintf(stderr, "flash-server: %s\n", err.c_str());
         return 1;
@@ -761,7 +788,7 @@ int start(int argc, char ** argv, runo::Routes & svr) {
     // a second gpu for the decoder cannot be split again later, so that setup loads up front and stays
     const bool prewarm = flag(argc, argv, "--prewarm") || !arg(argc, argv, "--decoder-device").empty();
     if (prewarm) {
-        std::lock_guard<std::mutex> lock(st.mem.job);
+        std::unique_lock<std::shared_mutex> lock(st.mem.job);
         if (!st.lm.ensure(&err)) {
             fprintf(stderr, "flash-server: %s\n", err.c_str());
             return 1;

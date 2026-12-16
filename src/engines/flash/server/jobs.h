@@ -62,7 +62,7 @@ struct Job {
     std::string status_json();
 };
 
-// FIFO of GPU work processed by one worker thread, results kept for the last few jobs.
+// FIFO of GPU work, jobs of one group run side by side up to the parallel limit, everything else runs alone
 class JobQueue {
   public:
     explicit JobQueue(size_t max_jobs = 32);
@@ -70,12 +70,19 @@ class JobQueue {
 
     std::shared_ptr<Job> create(const std::string & kind);
     std::shared_ptr<Job> find(const std::string & id);
-    void                 push(std::shared_ptr<Job> job, std::function<void(Job &)> fn);
+    void                 push(std::shared_ptr<Job> job, std::function<void(Job &)> fn, const std::string & group = "");
+    void                 set_parallel(int n);
     void                 stop();
     size_t               pending();
 
   private:
+    struct Item {
+        std::shared_ptr<Job>       job;
+        std::function<void(Job &)> fn;
+        std::string                group;
+    };
     void worker();
+    bool can_start() const;
 
     size_t                                                max_jobs_;
     std::mutex                                            jobs_mutex_;
@@ -83,7 +90,10 @@ class JobQueue {
     std::deque<std::string>                               order_;
     std::mutex                                            work_mutex_;
     std::condition_variable                               work_cv_;
-    std::deque<std::pair<std::shared_ptr<Job>, std::function<void(Job &)>>> work_;
+    std::deque<Item>                                      work_;
+    int                                                   running_  = 0;
+    int                                                   parallel_ = 1;
+    std::string                                           running_group_;
     bool                                                  stop_ = false;
     std::thread                                           thread_;
 };

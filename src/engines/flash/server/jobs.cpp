@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <random>
 #include <thread>
@@ -154,6 +155,24 @@ void JobQueue::stop() {
     }
     work_cv_.notify_all();
     if (thread_.joinable()) thread_.join();
+    // jobs already running finish first, they hold references into this queue
+    std::unique_lock<std::mutex> lock(work_mutex_);
+    work_cv_.wait(lock, [&] { return running_ == 0; });
+}
+
+void JobQueue::set_parallel(int n) {
+    {
+        std::lock_guard<std::mutex> lock(work_mutex_);
+        parallel_ = std::max(1, n);
+    }
+    work_cv_.notify_all();
+}
+
+bool JobQueue::can_start() const {
+    if (work_.empty()) return false;
+    if (running_ == 0) return true;
+    const Item & next = work_.front();
+    return !next.group.empty() && next.group == running_group_ && running_ < parallel_;
 }
 
 std::shared_ptr<Job> JobQueue::create(const std::string & kind) {
@@ -189,12 +208,12 @@ std::shared_ptr<Job> JobQueue::find(const std::string & id) {
     return it == jobs_.end() ? nullptr : it->second;
 }
 
-void JobQueue::push(std::shared_ptr<Job> job, std::function<void(Job &)> fn) {
+void JobQueue::push(std::shared_ptr<Job> job, std::function<void(Job &)> fn, const std::string & group) {
     {
         std::lock_guard<std::mutex> lock(work_mutex_);
-        work_.emplace_back(std::move(job), std::move(fn));
+        work_.push_back({ std::move(job), std::move(fn), group });
     }
-    work_cv_.notify_one();
+    work_cv_.notify_all();
 }
 
 size_t JobQueue::pending() {
@@ -204,20 +223,29 @@ size_t JobQueue::pending() {
 
 void JobQueue::worker() {
     for (;;) {
-        std::pair<std::shared_ptr<Job>, std::function<void(Job &)>> item;
+        Item item;
         {
             std::unique_lock<std::mutex> lock(work_mutex_);
-            work_cv_.wait(lock, [&] { return stop_ || !work_.empty(); });
+            work_cv_.wait(lock, [&] { return stop_ || can_start(); });
             if (stop_) return;
             item = std::move(work_.front());
             work_.pop_front();
+            if (item.job->cancel.load()) {
+                item.job->fail("cancelled before start");
+                continue;
+            }
+            running_++;
+            running_group_ = item.group;
         }
-        if (item.first->cancel.load()) {
-            item.first->fail("cancelled before start");
-            continue;
-        }
-        item.first->start();
-        item.second(*item.first);
+        std::thread([this, item = std::move(item)]() mutable {
+            item.job->start();
+            item.fn(*item.job);
+            {
+                std::lock_guard<std::mutex> lock(work_mutex_);
+                running_--;
+            }
+            work_cv_.notify_all();
+        }).detach();
     }
 }
 

@@ -540,6 +540,30 @@ std::map<std::string, std::string> score_metas(const std::string & abc) {
     return out;
 }
 
+void Turns::take() {
+    std::unique_lock<std::mutex> lock(mu_);
+    const uint64_t               ticket = next_++;
+    cv_.wait(lock, [&] { return serving_ == ticket; });
+}
+
+void Turns::give() {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        serving_++;
+    }
+    cv_.notify_all();
+}
+
+namespace {
+
+struct Turn {
+    Turns & turns;
+    explicit Turn(Turns & t) : turns(t) { turns.take(); }
+    ~Turn() { turns.give(); }
+};
+
+}  // namespace
+
 Engine::Engine(Lm & lm, Audio & audio) : lm_(lm), audio_(audio) {
     first_ = lm_.token_id("<|00000|>");
     last_  = lm_.token_id("<|32767|>");
@@ -734,11 +758,15 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
                 job.init.assign(req.init_latent.begin() + (size_t) start * LATENT_DIM, req.init_latent.begin() + (size_t) end * LATENT_DIM);
                 job.init_noise = req.init_noise;
             }
-            std::vector<float> window_latent = audio_.denoise(job);
-            const int          length        = end - start;
-            if (cancelled()) return;
-            const int64_t      pcm_start = committed - (int64_t) start * SAMPLES_PER_FRAME;
-            std::vector<float> pcm       = audio_.decode(window_latent, length, pcm_start, false);
+            std::vector<float> window_latent, pcm;
+            const int          length = end - start;
+            {
+                // a whole window per turn, so each song hears new audio before the next one renders
+                Turn turn(turns_);
+                window_latent = audio_.denoise(job);
+                if (cancelled()) return;
+                pcm = audio_.decode(window_latent, length, committed - (int64_t) start * SAMPLES_PER_FRAME, false);
+            }
             windows++;
             // blend the held tail of the last window into this one, publish what is stable
             const size_t frames = pcm.size() / 2;
@@ -798,6 +826,7 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
         job.full_context = true;
         job.init         = req.init_latent;
         job.init_noise   = req.init_noise;
+        Turn turn(turns_);
         latent = audio_.denoise(job);
         if (cancelled()) throw Cancelled();
         progress("decode", 0, 1);
@@ -824,6 +853,7 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
         job.steps        = req.steps;
         job.sampler      = req.sampler;
         job.full_context = true;
+        Turn turn(turns_);
         latent           = audio_.denoise(job);
         if (cancelled()) throw Cancelled();
         progress("decode", 0, 1);
@@ -949,8 +979,8 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
             hide.frames   = (int) std::lround(req.reference_hide * FRAME_RATE);
             hide.expected = duration > 0 ? std::min(music_limit, (int) std::lround(duration * FRAME_RATE)) : music_limit;
         }
-        lm_.hide_reference(hide);
-        SampleResult res = lm_.sample(r, full, on_token, cancelled, lanes);
+        lm_.hide_reference(hide, req.slot);
+        SampleResult res = lm_.sample(r, full, on_token, cancelled, lanes, req.slot);
         if (hide.frames > 0) fprintf(stderr, "[flash] %d music frames written with %lld reference cells hidden\n", (int) ids.size(), lm_.hidden_cells());
         if (res.end == SampleEnd::Paused) throw Cancelled();
         if (finished || (stage == "plan" && res.end == SampleEnd::Stop && res.stop_id == think_)) {

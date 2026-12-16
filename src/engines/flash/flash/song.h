@@ -3,8 +3,11 @@
 #include "flash/audio.h"
 #include "flash/lm.h"
 
+#include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -54,6 +57,7 @@ struct SongRequest {
     int         redo    = 16;
     bool        stream  = true;
     bool        overlap = true;   // the dit may render while the lm still writes, off when both do not fit at once
+    int         slot    = 0;      // the lm slot this song samples in, songs in other slots share its decodes
     bool        master  = false;
     bool        music   = true;
     bool        render  = true;   // false returns the music tokens without making audio
@@ -101,15 +105,28 @@ std::map<std::string, std::string> read_plan(const std::string & plan);
 std::string chat_prompt(const std::string & user);
 std::string user_lyrics(const std::string & lyrics);  // "# Lyric\n..." the way the user turn writes it
 
+// songs rendering at once take turns a window at a time, in the order they asked
+class Turns {
+  public:
+    void take();
+    void give();
+
+  private:
+    std::mutex              mu_;
+    std::condition_variable cv_;
+    uint64_t                next_ = 0, serving_ = 0;
+};
+
 class Engine {
   public:
     Engine(Lm & lm, Audio & audio);
-    // throws std::runtime_error, "cancelled" when the callbacks asked to stop
+    // throws std::runtime_error, "cancelled" when the callbacks asked to stop, safe to call from several threads with different slots
     SongResult run(const SongRequest & req, const SongCallbacks & cb);
 
   private:
     Lm &    lm_;
     Audio & audio_;
+    Turns   turns_;
     int     first_ = -1, last_ = -1, think_ = -1, eos_ = -1;
     std::vector<int> stops_;
 };
