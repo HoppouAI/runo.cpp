@@ -107,7 +107,7 @@ bool configured(const Engine & e) {
 
 void run_start(Engine & e) {
     std::lock_guard<std::mutex> life(e.life);
-    if (e.state == State::running || e.state == State::starting) return;
+    if (e.state == State::running) return;
     e.state   = State::starting;
     e.message = "";
     std::vector<std::string> words = { std::string("runo-") + e.name };
@@ -155,6 +155,11 @@ void run_stop(Engine & e) {
 
 void start_async(Engine & e) {
     if (e.loader.joinable()) e.loader.join();
+    // callers polling /engines right after this must not see an old failed state
+    if (e.state != State::running) {
+        e.message = "";
+        e.state   = State::starting;
+    }
     e.loader = std::thread([&e] { run_start(e); });
 }
 

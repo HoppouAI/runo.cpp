@@ -61,17 +61,21 @@ void reader_main() {
     for (;;) {
         const int n = (int) fd_read(read_fd, buf, sizeof(buf));
         if (n <= 0) break;
-        fd_write(real_fd, buf, (size_t) n);
         partial.append(buf, (size_t) n);
         size_t pos;
         while ((pos = partial.find('\n')) != std::string::npos) {
+            // whole lines only, msvc's unbuffered stderr writes one fprintf in several pieces
+            fd_write(real_fd, partial.data(), pos + 1);
             std::string line = partial.substr(0, pos);
             if (!line.empty() && line.back() == '\r') line.pop_back();
             push_line(std::move(line));
             partial.erase(0, pos + 1);
         }
     }
-    if (!partial.empty()) push_line(std::move(partial));
+    if (!partial.empty()) {
+        fd_write(real_fd, partial.data(), partial.size());
+        push_line(std::move(partial));
+    }
     fd_close(read_fd);
 }
 
