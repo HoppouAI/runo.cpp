@@ -33,6 +33,7 @@
 #include "model-store.h"
 #include "pipeline-lm.h"
 #include "pipeline-synth.h"
+#include "pipeline-synth-impl.h"
 #include "pipeline-understand.h"
 #include "progress.h"
 #include "request.h"
@@ -2239,6 +2240,9 @@ static void usage(const char * prog) {
             "  --keep-loaded           Keep models in VRAM between requests\n"
             "  --vram-budget <MB|auto> Keep models loaded while they fit, evict least recently used\n"
             "  --idle-unload <sec>     Unload models nobody has used for this long (default: 0, never)\n"
+            "  --prewarm-lm <name>     Load this composer at startup\n"
+            "  --prewarm-dit <name>    Load this sound model, its text encoder and VAE at startup\n"
+            "  --prewarm-vae <name>    VAE for --prewarm-dit (default: the first one)\n"
             "  --vae-chunk <N>         Latent frames per tile (default: %d)\n"
             "  --vae-overlap <N>       Overlap frames per side (default: %d)\n"
             "\n"
@@ -2258,6 +2262,47 @@ static void usage(const char * prog) {
 
 static std::thread g_worker;
 static std::thread g_idle_unloader;
+static std::string g_prewarm_lm;
+static std::string g_prewarm_dit;
+static std::string g_prewarm_vae;
+
+// first job on the worker, the store keeps whatever the memory policy allows. composer goes last since a song needs it first
+static void prewarm() {
+    auto                  hold = registry_refresh();
+    const ModelRegistry & reg  = *hold;
+    Timer                 t;
+    const std::string  dit_name = resolve_name(reg.dit, g_prewarm_dit, "");
+    const std::string  vae_name = resolve_name(reg.vae, g_prewarm_vae, "");
+    const ModelEntry * dit      = g_prewarm_dit.empty() ? nullptr : registry_find(reg.dit, dit_name.c_str());
+    const ModelEntry * vae      = registry_find(reg.vae, vae_name.c_str());
+    if (dit && vae && !reg.text_enc.empty()) {
+        AceSynthParams p    = g_synth_params;
+        p.text_encoder_path = reg.text_enc[0].path.c_str();
+        p.dit_path          = dit->path.c_str();
+        p.vae_path          = vae->path.c_str();
+        if (AceSynth * ctx = ace_synth_load(g_store, &p)) {
+            if (void * m = store_require_text_enc(g_store, ctx->text_enc_key)) store_release(g_store, m);
+            if (void * m = store_require_dit(g_store, ctx->dit_key)) store_release(g_store, m);
+            if (void * m = store_require_vae_dec(g_store, ctx->vae_dec_key)) store_release(g_store, m);
+            ace_synth_free(ctx);
+        }
+    } else if (!g_prewarm_dit.empty()) {
+        fprintf(stderr, "[Server] prewarm: no sound model named %s\n", g_prewarm_dit.c_str());
+    }
+    if (!g_prewarm_lm.empty()) {
+        if (const ModelEntry * e = registry_find(reg.lm, g_prewarm_lm.c_str())) {
+            AceLmParams p = g_lm_params;
+            p.model_path  = e->path.c_str();
+            if (AceLm * ctx = ace_lm_load(g_store, &p)) {
+                if (void * m = store_require_lm(g_store, *ace_lm_lm_key(ctx))) store_release(g_store, m);
+                ace_lm_free(ctx);
+            }
+        } else {
+            fprintf(stderr, "[Server] prewarm: no composer named %s\n", g_prewarm_lm.c_str());
+        }
+    }
+    fprintf(stderr, "[Server] prewarmed in %.1f s\n", t.ms() / 1000.0);
+}
 
 int start(int argc, char ** argv, runo::Routes & svr) {
     ace_lm_default_params(&g_lm_params);
@@ -2267,6 +2312,9 @@ int start(int argc, char ** argv, runo::Routes & svr) {
     g_budget_mode  = false;
     g_budget_bytes = 0;
     g_idle_unload  = 0;
+    g_prewarm_lm.clear();
+    g_prewarm_dit.clear();
+    g_prewarm_vae.clear();
 
     const char * host         = "127.0.0.1";
     int          port         = 8080;
@@ -2299,6 +2347,12 @@ int start(int argc, char ** argv, runo::Routes & svr) {
             g_budget_bytes = strcmp(v, "auto") == 0 ? 0 : (size_t) atoll(v) * 1024 * 1024;
         } else if (!strcmp(argv[i], "--idle-unload") && i + 1 < argc) {
             g_idle_unload = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--prewarm-lm") && i + 1 < argc) {
+            g_prewarm_lm = argv[++i];
+        } else if (!strcmp(argv[i], "--prewarm-dit") && i + 1 < argc) {
+            g_prewarm_dit = argv[++i];
+        } else if (!strcmp(argv[i], "--prewarm-vae") && i + 1 < argc) {
+            g_prewarm_vae = argv[++i];
 
             // server
         } else if (!strcmp(argv[i], "--host") && i + 1 < argc) {
@@ -2487,6 +2541,7 @@ int start(int argc, char ** argv, runo::Routes & svr) {
 
     // start FIFO worker thread (processes all GPU jobs in order)
     g_worker = std::thread(worker_main);
+    if (!g_prewarm_lm.empty() || !g_prewarm_dit.empty()) work_push(std::make_shared<Job>(), prewarm);
 
     (void) host;
     (void) port;
