@@ -593,6 +593,7 @@ int start(int argc, char ** argv, runo::Routes & svr) {
     lo.model   = st.models.lm;
     lo.drafter = st.models.drafter;
     lo.device  = arg(argc, argv, "--lm-device", arg(argc, argv, "--device"));
+    if (lo.device == "CPU" || lo.device == "cpu") lo.device.clear();
     lo.threads = std::atoi(arg(argc, argv, "--threads", "-1").c_str());
     lo.batch   = std::atoi(arg(argc, argv, "--batch", "512").c_str());
     // 0 keeps the lm in system ram so a small card only holds the dit and decoder

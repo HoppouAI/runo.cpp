@@ -232,6 +232,47 @@ void set_env(const char * name, const std::string & value) {
 #endif
 }
 
+std::string take_arg(std::vector<std::string> & args, const char * name) {
+    for (size_t i = 0; i + 1 < args.size(); i++) {
+        if (args[i] == name) {
+            std::string v = args[i + 1];
+            args.erase(args.begin() + (long) i, args.begin() + (long) i + 2);
+            return v;
+        }
+    }
+    return "";
+}
+
+std::string g_backend = "auto";
+int         g_threads = 0;
+
+// turns --gpu and --device into the engine's device, at boot and whenever a restart brings new options
+void configure(Engine & e) {
+    const std::string gpu = take_arg(e.args, "--gpu");
+    std::string       dev = e.device_flags ? get_arg(e.args, "--device") : take_arg(e.args, "--device");
+    if (dev.empty()) dev = default_device(g_backend, gpu.empty() ? 0 : std::atoi(gpu.c_str()));
+    if (dev.empty()) {
+        fprintf(stderr, "[runo] no %s device found for %s, using the cpu\n", g_backend.c_str(), e.name);
+        dev = "CPU";
+    }
+    e.device = dev;
+    if (e.device_flags && g_threads > 0 && !has_arg(e.args, "--threads")) {
+        e.args.push_back("--threads");
+        e.args.push_back(std::to_string(g_threads));
+    }
+    // acestep picks its device from this variable when it first loads a model
+    if (e.name == std::string("ace")) set_env("GGML_BACKEND", dev);
+    // flash keeps its lm off the gpu when it runs on the cpu
+    if (e.name == std::string("flash") && dev == "CPU") {
+        for (const char * f : { "--lm-gpu-layers", "--audiotok-gpu-layers" }) {
+            if (!has_arg(e.args, f)) {
+                e.args.push_back(f);
+                e.args.push_back("0");
+            }
+        }
+    }
+}
+
 void on_signal(int) {
     if (g_server) g_server->stop();
 }
@@ -308,53 +349,11 @@ int main(int argc, char ** argv) {
     if (!port_s.empty()) port = std::atoi(port_s.c_str());
     if (!threads_s.empty()) threads = std::atoi(threads_s.c_str());
 
+    g_backend = backend;
+    g_threads = threads;
     runo::logs_start();
     fprintf(stderr, "[runo] runo-server %s\n", RUNO_VERSION);
-
-    for (auto & e : g_engines) {
-        std::string gpu = get_arg(e.args, "--gpu");
-        if (!gpu.empty()) {
-            for (size_t i = 0; i + 1 < e.args.size(); i++) {
-                if (e.args[i] == "--gpu") {
-                    e.args.erase(e.args.begin() + (long) i, e.args.begin() + (long) i + 2);
-                    break;
-                }
-            }
-        }
-        e.device = get_arg(e.args, "--device");
-        if (!e.device_flags && !e.device.empty()) {
-            for (size_t i = 0; i + 1 < e.args.size(); i++) {
-                if (e.args[i] == "--device") {
-                    e.args.erase(e.args.begin() + (long) i, e.args.begin() + (long) i + 2);
-                    break;
-                }
-            }
-        }
-        if (e.device.empty()) e.device = default_device(backend, gpu.empty() ? 0 : std::atoi(gpu.c_str()));
-        if (e.device.empty()) {
-            fprintf(stderr, "[runo] no %s device found for %s\n", backend.c_str(), e.name);
-            e.device = "CPU";
-        }
-        if (e.device_flags && threads > 0 && !has_arg(e.args, "--threads")) {
-            e.args.push_back("--threads");
-            e.args.push_back(std::to_string(threads));
-        }
-    }
-    // acestep picks its device from this variable when it first loads a model
-    set_env("GGML_BACKEND", find_engine("ace")->device);
-    // flash keeps the lm off the gpu when it runs on the cpu
-    Engine * fl = find_engine("flash");
-    if (fl->device == "CPU") {
-        for (const char * f : { "--lm-gpu-layers", "--audiotok-gpu-layers" }) {
-            if (!has_arg(fl->args, f)) {
-                fl->args.push_back(f);
-                fl->args.push_back("0");
-            }
-        }
-    }
-    for (auto & e : g_engines) {
-        if (e.name == std::string("flash") && e.device == "CPU") e.device = "";
-    }
+    for (auto & e : g_engines) configure(e);
 
     httplib::Server svr;
     g_server = &svr;
@@ -397,8 +396,11 @@ int main(int argc, char ** argv) {
         if (!req.body.empty()) {
             try {
                 json body = json::parse(req.body);
-                if (body.contains("args")) e->args = body["args"].get<std::vector<std::string>>();
-                if (body.contains("device")) e->device = body["device"].get<std::string>();
+                if (body.contains("args")) {
+                    std::lock_guard<std::mutex> life(e->life);
+                    e->args = body["args"].get<std::vector<std::string>>();
+                    configure(*e);
+                }
             } catch (const std::exception & ex) {
                 json_reply(res, 400, { { "error", std::string("bad json: ") + ex.what() } });
                 return;
