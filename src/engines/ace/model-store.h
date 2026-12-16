@@ -143,6 +143,8 @@ size_t store_vram_bytes(const ModelStore * s);
 int    store_gpu_module_count(const ModelStore * s);
 // unloads every gpu module nobody has held for idle_seconds, returns how many went
 int    store_unload_idle(ModelStore * s, double idle_seconds);
+// drops every gpu module even if a failed job still counts as holding it
+void   store_unload_all(ModelStore * s);
 
 // RAII helper. Builds on top of store_release, nothing else.
 struct ModelHandle {

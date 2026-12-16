@@ -6,6 +6,7 @@
 // qwen3.h, qwen3-lm.h, cond.h, dit.h, vae.h.
 
 #include "ggml-backend.h"
+#include "../../fatal.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -131,7 +132,7 @@ static BackendPair backend_init(const char * label) {
     bp.backend     = g_backend_device ? ggml_backend_init_by_name(g_backend_device, nullptr) : ggml_backend_init_best();
     if (!bp.backend) {
         fprintf(stderr, "[Load] FATAL: no backend available\n");
-        exit(1);
+        runo::fatal();
     }
     bool best_is_cpu = (strcmp(ggml_backend_name(bp.backend), "CPU") == 0);
     int  n_threads   = backend_cpu_n_threads();
@@ -144,7 +145,7 @@ static BackendPair backend_init(const char * label) {
     }
     if (!bp.cpu_backend) {
         fprintf(stderr, "[Load] FATAL: failed to init CPU backend\n");
-        exit(1);
+        runo::fatal();
     }
     bp.has_gpu = !best_is_cpu;
     fprintf(stderr, "[Load] %s backend: %s (CPU threads: %d)\n", label, ggml_backend_name(bp.backend), n_threads);
@@ -191,7 +192,7 @@ static ggml_backend_sched_t backend_sched_new(BackendPair bp, int max_nodes) {
     ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, n, max_nodes, false, true);
     if (!sched) {
         fprintf(stderr, "[Load] FATAL: failed to create scheduler\n");
-        exit(1);
+        runo::fatal();
     }
     return sched;
 }

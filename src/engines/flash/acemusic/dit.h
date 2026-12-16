@@ -130,7 +130,7 @@ static void dit_load_tower(Dit * m, DitTower * t, const std::string & name) {
             const bool present = gguf_find_tensor(m->file.gguf, (p + field).c_str()) >= 0;
             if (present != has_refiner) {
                 fprintf(stderr, "[DiT] Incomplete or unexpected GGUF refiner at %s%s\n", p.c_str(), field);
-                exit(1);
+                runo::fatal();
             }
         }
         if (has_refiner) {
@@ -172,7 +172,7 @@ static void dit_load(Dit * m, const char * path, const char * expected_refiner =
     m->file = {};
     if (!gf_load(&m->file, path)) {
         fprintf(stderr, "[DiT] FATAL: cannot load %s\n", path);
-        exit(1);
+        runo::fatal();
     }
     // A converted file can outlive the safetensors from which it was made.
     auto refiner = gguf_find_key(m->file.gguf, "dit.refiner.sha256");
@@ -180,11 +180,11 @@ static void dit_load(Dit * m, const char * path, const char * expected_refiner =
         fprintf(stderr,
                 "[DiT] dit.gguf has no refiner (layers 18-23); without it the audio sounds wrong. "
                 "Download the DiT weights again with `acemusic download` and reconvert dit.gguf.\n");
-        exit(1);
+        runo::fatal();
     }
     if (expected_refiner && std::string(expected_refiner) != gguf_get_val_str(m->file.gguf, refiner)) {
         fprintf(stderr, "[DiT] GGUF refiner differs from source. Reconvert dit.gguf.\n");
-        exit(1);
+        runo::fatal();
     }
     m->backends = backend_init("DiT");
     m->sched    = backend_sched_new(m->backends, 8192);
@@ -230,7 +230,7 @@ static void dit_load(Dit * m, const char * path, const char * expected_refiner =
     m->weights.staging.push_back(std::move(zeros));
 
     if (!wctx_alloc(&m->weights, m->backends.backend)) {
-        exit(1);
+        runo::fatal();
     }
     m->refiner_staging.clear();
     m->prompt_embed     = (const ggml_fp16_t *) gf_get_data(m->file, "prompt.embed");
@@ -467,7 +467,7 @@ static std::vector<float> dit_encode_text_once(Dit *               m,
     m->graph_audio = -1;
     if (!ggml_backend_sched_alloc_graph(m->sched, graph)) {
         fprintf(stderr, "[DiT] FATAL: graph allocation failed for %d text tokens\n", n);
-        exit(1);
+        runo::fatal();
     }
 
     std::vector<float>       rows((size_t) n * t.hidden);
@@ -512,7 +512,7 @@ static std::vector<float> dit_encode_text(Dit *               m,
     rows = dit_encode_text_once(m, t, table, ids, n, true);
     if (!std::all_of(rows.begin(), rows.end(), finite)) {
         fprintf(stderr, "[DiT] FATAL: non-finite lyric encoding after the FP16 retry (%d tokens)\n", n);
-        exit(1);
+        runo::fatal();
     }
     return rows;
 }
@@ -583,7 +583,7 @@ static void dit_build(Dit * m, int prompt, int lyric, int audio) {
     ggml_build_forward_expand(m->graph, m->velocity);
     if (!ggml_backend_sched_alloc_graph(m->sched, m->graph)) {
         fprintf(stderr, "[DiT] FATAL: graph allocation failed for %d tokens\n", total);
-        exit(1);
+        runo::fatal();
     }
     m->graph_ctx    = ctx;
     m->graph_prompt = prompt;

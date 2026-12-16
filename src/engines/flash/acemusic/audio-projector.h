@@ -72,7 +72,7 @@ static void audio_projector_build(AudioProjector * m, int frames) {
     ggml_build_forward_expand(m->graph, m->output);
     if (!ggml_backend_sched_alloc_graph(m->sched, m->graph)) {
         fprintf(stderr, "[AudioProjector] FATAL: graph allocation failed for %d frames\n", frames);
-        exit(1);
+        runo::fatal();
     }
     m->graph_ctx    = ctx;
     m->graph_frames = frames;

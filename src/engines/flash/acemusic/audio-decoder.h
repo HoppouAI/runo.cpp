@@ -70,7 +70,7 @@ static void audio_decoder_load(AudioDecoder * m, const char * path) {
     GGUFModel gf = {};
     if (!gf_load(&gf, path)) {
         fprintf(stderr, "[AudioDecoder] FATAL: cannot load %s\n", path);
-        exit(1);
+        runo::fatal();
     }
     m->latent_channels    = (int) gf_get_u32(gf, "audio_decoder.latent_channels");
     m->width              = (int) gf_get_u32(gf, "audio_decoder.width");
@@ -113,7 +113,7 @@ static void audio_decoder_load(AudioDecoder * m, const char * path) {
     m->output_w = load("output.weight");
     m->output_b = load("output.bias");
     if (!wctx_alloc(&m->weights, m->backends.backend)) {
-        exit(1);
+        runo::fatal();
     }
     gf_close(&gf);
 
@@ -240,7 +240,7 @@ static void audio_decoder_build(AudioDecoder * m, int frames) {
     ggml_build_forward_expand(m->graph, m->right);
     if (!ggml_backend_sched_alloc_graph(m->sched, m->graph)) {
         fprintf(stderr, "[AudioDecoder] FATAL: graph allocation failed for %d frames\n", frames);
-        exit(1);
+        runo::fatal();
     }
     m->graph_ctx    = ctx;
     m->graph_frames = frames;

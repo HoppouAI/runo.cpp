@@ -412,7 +412,7 @@ static void qwen3_forward(Qwen3GGML * m, const int * token_ids, int S, float * o
     // Allocate
     if (!ggml_backend_sched_alloc_graph(m->sched, gf)) {
         fprintf(stderr, "[TextEncoder] FATAL: failed to allocate graph (%d tokens)\n", S);
-        exit(1);
+        runo::fatal();
     }
 
     // Set inputs
@@ -469,7 +469,7 @@ static void qwen3_embed_lookup(Qwen3GGML * m, const int * token_ids, int S, floa
 
     if (!ggml_backend_sched_alloc_graph(m->sched, gf)) {
         fprintf(stderr, "[TextEncoder] FATAL: failed to allocate graph (embed lookup, %d tokens)\n", S);
-        exit(1);
+        runo::fatal();
     }
     ggml_backend_tensor_set(t_ids, token_ids, 0, S * sizeof(int));
     ggml_backend_sched_graph_compute(m->sched, gf);

@@ -315,6 +315,19 @@ ModelStore * store_create(EvictPolicy policy, size_t budget_bytes) {
     return s;
 }
 
+void store_unload_all(ModelStore * s) {
+    if (!s) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(s->mtx);
+    for (auto & kv : s->gpu) {
+        fprintf(stderr, "[Store] Unload %s after a failed job\n", kv.second.label);
+        kv.second.deleter(kv.second.ptr);
+    }
+    s->gpu.clear();
+    s->handle_to_key.clear();
+}
+
 void store_free(ModelStore * s) {
     if (!s) {
         return;

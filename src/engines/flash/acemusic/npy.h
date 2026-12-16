@@ -4,6 +4,8 @@
 // The coordinator saves latents and PCM with numpy.save: little-endian float32, C order,
 // one or two dimensions. Only that form is handled.
 
+#include "../../fatal.h"
+
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -20,7 +22,7 @@ static NpyArray npy_read(const char * path) {
     FILE * file = fopen(path, "rb");
     if (!file) {
         fprintf(stderr, "[npy] FATAL: cannot open %s\n", path);
-        exit(1);
+        runo::fatal();
     }
     unsigned char head[10];
     size_t        got    = fread(head, 1, 10, file);
@@ -60,7 +62,7 @@ static std::vector<int32_t> npy_read_ints(const char * path) {
     FILE * file = fopen(path, "rb");
     if (!file) {
         fprintf(stderr, "[npy] FATAL: cannot open %s\n", path);
-        exit(1);
+        runo::fatal();
     }
     unsigned char head[12];
     size_t        got    = fread(head, 1, 10, file);

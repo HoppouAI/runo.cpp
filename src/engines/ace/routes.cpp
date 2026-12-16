@@ -137,6 +137,7 @@ static void fd_close(int fd) {
 // by one worker thread. GPU access is serialized by construction.
 struct Job;
 static void job_bind(const std::shared_ptr<Job> & job);
+static void job_failed(const std::shared_ptr<Job> & job, const char * why);
 
 static std::deque<std::pair<std::shared_ptr<Job>, std::function<void()>>> g_work_queue;
 static std::mutex                                                          mtx_work;
@@ -166,7 +167,11 @@ static void worker_main() {
             g_work_queue.pop_front();
         }
         job_bind(job);
-        fn();
+        try {
+            fn();
+        } catch (const std::exception & e) {
+            job_failed(job, e.what());
+        }
         job_bind(nullptr);
     }
 }
@@ -289,6 +294,18 @@ struct Job {
     // and only reads result fields after seeing done/failed. this guarantees
     // visibility without an explicit mutex on the result fields.
 };
+
+static void job_failed(const std::shared_ptr<Job> & job, const char * why) {
+    fprintf(stderr, "[Server] job failed: %s\n", why);
+    // the failed job never released what it held, and strict eviction aborts on a held module
+    store_unload_all(g_store);
+    if (!job) {
+        return;
+    }
+    job->result_body = std::string("{\"error\":\"") + why + "\"}";
+    job->result_mime = "application/json";
+    job->status.store(job->cancel.load() ? JobStatus::CANCELLED : JobStatus::FAILED);
+}
 
 static std::mutex                                            mtx_jobs;
 static std::unordered_map<std::string, std::shared_ptr<Job>> g_jobs;

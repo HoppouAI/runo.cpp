@@ -45,7 +45,7 @@ static void vae_enc_load(VAEEncoder * m, const char * path) {
     GGUFModel gf = {};
     if (!gf_load(&gf, path)) {
         fprintf(stderr, "[VAE-Enc] FATAL: cannot load %s\n", path);
-        exit(1);
+        runo::fatal();
     }
 
     // Encoder channel layout (mirror of decoder, bottom-up):
@@ -112,7 +112,7 @@ static void vae_enc_load(VAEEncoder * m, const char * path) {
     m->buf         = ggml_backend_alloc_ctx_tensors(ctx, m->backend);
     if (!m->buf) {
         fprintf(stderr, "[VAE-Enc] FATAL: failed to allocate weight buffer\n");
-        exit(1);
+        runo::fatal();
     }
     fprintf(stderr, "[VAE-Enc] Backend: %s, Weight buffer: %.1f MB\n", ggml_backend_name(m->backend),
             (float) ggml_backend_buffer_get_size(m->buf) / (1024 * 1024));

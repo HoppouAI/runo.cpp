@@ -148,12 +148,12 @@ static struct ggml_tensor * dit_load_proj_in_w(WeightCtx *         wctx,
     int64_t idx = gguf_find_tensor(gf.gguf, name.c_str());
     if (idx < 0) {
         fprintf(stderr, "[GGUF] FATAL: tensor '%s' not found\n", name.c_str());
-        exit(1);
+        runo::fatal();
     }
     struct ggml_tensor * src = ggml_get_tensor(gf.meta, name.c_str());
     if (!src) {
         fprintf(stderr, "[GGUF] FATAL: meta tensor '%s' not found\n", name.c_str());
-        exit(1);
+        runo::fatal();
     }
     size_t       offset = gguf_get_tensor_offset(gf.gguf, idx);
     const void * raw    = gf.mapping + gf.data_offset + offset;
@@ -187,7 +187,7 @@ static struct ggml_tensor * dit_load_proj_in_w(WeightCtx *         wctx,
         cvt([&](int i) { return s[i]; });
     } else {
         fprintf(stderr, "[GGUF] FATAL: unsupported type %d for '%s' in proj_in pre-permute\n", src->type, name.c_str());
-        exit(1);
+        runo::fatal();
     }
     wctx->pending.push_back({ dst, data, n * sizeof(float), 0 });
     wctx->staging.push_back(std::move(buf));
@@ -205,12 +205,12 @@ static struct ggml_tensor * dit_load_proj_out_w(WeightCtx *         wctx,
     int64_t idx = gguf_find_tensor(gf.gguf, name.c_str());
     if (idx < 0) {
         fprintf(stderr, "[GGUF] FATAL: tensor '%s' not found\n", name.c_str());
-        exit(1);
+        runo::fatal();
     }
     struct ggml_tensor * src = ggml_get_tensor(gf.meta, name.c_str());
     if (!src) {
         fprintf(stderr, "[GGUF] FATAL: meta tensor '%s' not found\n", name.c_str());
-        exit(1);
+        runo::fatal();
     }
     size_t       offset = gguf_get_tensor_offset(gf.gguf, idx);
     const void * raw    = gf.mapping + gf.data_offset + offset;
@@ -245,7 +245,7 @@ static struct ggml_tensor * dit_load_proj_out_w(WeightCtx *         wctx,
     } else {
         fprintf(stderr, "[GGUF] FATAL: unsupported type %d for '%s' in proj_out pre-permute\n", src->type,
                 name.c_str());
-        exit(1);
+        runo::fatal();
     }
     wctx->pending.push_back({ dst, data, n * sizeof(float), 0 });
     wctx->staging.push_back(std::move(buf));

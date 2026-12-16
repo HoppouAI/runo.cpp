@@ -606,7 +606,7 @@ static void qw3lm_forward(Qwen3LM * m, const int * token_ids, int n_tokens, int 
     ggml_backend_sched_reset(m->sched);
     if (!ggml_backend_sched_alloc_graph(m->sched, gf)) {
         fprintf(stderr, "[LM] FATAL: failed to allocate graph (prefill, %d tokens)\n", n_tokens);
-        exit(1);
+        runo::fatal();
     }
 
     // Set token IDs
@@ -679,7 +679,7 @@ static void qw3lm_forward_batch(Qwen3LM *   m,
         }
         if (kl > c.max_seq_len) {
             fprintf(stderr, "[LM-Batch] FATAL: kv_len %d > max_seq %d (set %d)\n", kl, c.max_seq_len, kv_sets[i]);
-            exit(1);
+            runo::fatal();
         }
     }
 
@@ -862,7 +862,7 @@ static void qw3lm_forward_batch(Qwen3LM *   m,
 
         if (!static_graph_alloc(&m->batch_graph.graph, m->backend, m->sched, gf)) {
             fprintf(stderr, "[LM] FATAL: failed to allocate graph (batch decode, N=%d)\n", N);
-            exit(1);
+            runo::fatal();
         }
 
         m->batch_graph.gf            = gf;

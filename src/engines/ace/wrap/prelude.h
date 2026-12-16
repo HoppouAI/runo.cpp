@@ -73,3 +73,4 @@
 #define mp3dec_f32_to_s16   ace_mp3dec_f32_to_s16
 
 #include "../../../server/routes.h"
+#include "../../fatal.h"

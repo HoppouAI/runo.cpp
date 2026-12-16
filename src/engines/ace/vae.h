@@ -168,7 +168,7 @@ static void vae_ggml_load(VAEGGML * m, const char * path) {
     GGUFModel gf = {};
     if (!gf_load(&gf, path)) {
         fprintf(stderr, "[VAE] FATAL: cannot load %s\n", path);
-        exit(1);
+        runo::fatal();
     }
 
     static const int strides[]   = { 10, 6, 4, 4, 2 };
@@ -221,7 +221,7 @@ static void vae_ggml_load(VAEGGML * m, const char * path) {
     m->buf         = ggml_backend_alloc_ctx_tensors(ctx, m->backend);
     if (!m->buf) {
         fprintf(stderr, "[VAE] FATAL: failed to allocate weight buffer\n");
-        exit(1);
+        runo::fatal();
     }
     ace_progress("load", 0, 0, "VAE");
     fprintf(stderr, "[VAE] Backend: %s, Weight buffer: %.1f MB\n", ggml_backend_name(m->backend),
