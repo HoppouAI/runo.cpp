@@ -1,0 +1,79 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace flash {
+
+struct LmOptions {
+    std::string model, drafter;
+    std::string device;  // ggml device name, empty keeps the first gpu
+    int         context    = 24576;
+    int         gpu_layers = 999;
+    int         threads    = -1;
+    int         batch      = 512;  // prompt tokens per pass
+    bool        vocab_only = false;
+};
+
+// one stage's sampling rule, same fields as the acemusic-lm sample command
+struct Recipe {
+    uint64_t         seed = 0;
+    int              limit = 0, top_k = 0, window = 0, history = 0;
+    double           temperature = 1.0, top_p = 1.0, penalty = 1.0;
+    int32_t          allow_first = -1, allow_last = -1, block_first = -1, block_last = -1;
+    int              draft = 0;
+    std::vector<int> stops;
+};
+
+// a negative lane for guidance, the output moves away from it by scale - 1
+struct Lane {
+    std::vector<int> ids;
+    double           scale = 1.0;
+    const double *   live  = nullptr;  // read before every token when set, the caller changes it from on_token
+};
+
+// the music stage cannot see the reference frames within frames of the spot that lines up in time, 0 is off
+struct ReferenceHide {
+    int frames   = 0;
+    int expected = 0;  // music frames the stage is planned to write
+    int first = -1, last = -1;  // music token id range
+};
+
+enum class SampleEnd { Stop, Length, Paused, Halted };
+
+struct SampleResult {
+    SampleEnd end     = SampleEnd::Length;
+    int       stop_id = -1;
+};
+
+// token callback returns false to halt the stage at the next safe point
+using TokenFn  = std::function<bool(int token, const std::string & piece)>;
+using CancelFn = std::function<bool()>;
+
+class Lm {
+  public:
+    Lm();
+    ~Lm();
+    bool load(const LmOptions & opts, std::string * err);
+    std::vector<int> tokenize(const std::string & text) const;
+    std::string      detokenize(const std::vector<int> & ids) const;
+    int              token_id(const std::string & token) const;
+    int              n_vocab() const;
+    std::string      weight_type() const;
+    bool             has_drafter() const;
+    int              guide_lanes() const;  // how many negative lanes fit next to the prompt
+    int              context() const;      // tokens one lane holds
+    bool             use_lora(const std::string & path, float scale, std::string * err);  // empty path or scale 0 turns it off
+    void             hide_reference(const ReferenceHide & h);  // applies to the next sample call
+    long long        hidden_cells();  // attention mask cells hidden since the last call
+    SampleResult     sample(const Recipe & r, const std::vector<int> & ids, const TokenFn & on_token, const CancelFn & cancelled, const std::vector<Lane> & lanes = {});
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> d;
+};
+
+}  // namespace flash

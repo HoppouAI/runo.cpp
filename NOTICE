@@ -1,0 +1,4 @@
+ACE Music v1 Flash is licensed under the ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved.
+
+src/acemusic, llama.patch and convert come from https://github.com/ACE-Music/ACE-Music-V1-Flash (Apache-2.0), parts of src/acemusic are adapted from acestep.cpp (MIT), see licenses/.
+src/flash/lm.cpp is adapted from their src/cpp/tools/acemusic-lm.cpp, src/flash/song.cpp ports their acemusic/lm and timeline code.

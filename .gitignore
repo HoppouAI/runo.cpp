@@ -1,0 +1,6 @@
+build*/
+*.log
+*.gguf
+/models/
+.vs/
+.vscode/

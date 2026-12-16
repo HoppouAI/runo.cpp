@@ -1,0 +1,640 @@
+// flash-server: HTTP server for ACE Music v1 Flash songs, same job api shape as yue2-server
+#include "flash/audio.h"
+#include "flash/audiotok.h"
+#include "flash/lm.h"
+#include "flash/master.h"
+#include "flash/song.h"
+#include "server/jobs.h"
+#include "../../../server/routes.h"
+
+#include <httplib.h>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <string>
+#include <vector>
+
+using json = nlohmann::json;
+using namespace flash;
+using namespace flash::server;
+
+namespace {
+
+const char * BOUNDARY = "flash-boundary";
+
+std::string part(const std::string & name, const std::string & mime, const std::string & body) {
+    return std::string("--") + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\nContent-Type: " + mime + "\r\n\r\n" + body + "\r\n";
+}
+
+std::string wav16(const float * pcm, size_t frames) {
+    const uint32_t data = (uint32_t) (frames * 4);
+    std::string    out(44 + data, '\0');
+    auto           put32 = [&](size_t at, uint32_t v) { memcpy(&out[at], &v, 4); };
+    auto           put16 = [&](size_t at, uint16_t v) { memcpy(&out[at], &v, 2); };
+    memcpy(&out[0], "RIFF", 4);
+    put32(4, 36 + data);
+    memcpy(&out[8], "WAVEfmt ", 8);
+    put32(16, 16);
+    put16(20, 1);
+    put16(22, 2);
+    put32(24, SAMPLE_RATE);
+    put32(28, SAMPLE_RATE * 4);
+    put16(32, 4);
+    put16(34, 16);
+    memcpy(&out[36], "data", 4);
+    put32(40, data);
+    int16_t * dst = (int16_t *) &out[44];
+    for (size_t i = 0; i < frames * 2; i++) {
+        float v = std::max(-1.0f, std::min(1.0f, pcm[i]));
+        dst[i]  = (int16_t) std::lrint(v * 32767.0f);
+    }
+    return out;
+}
+
+// model text can end up with a broken utf-8 byte, that should never throw away a finished song
+std::string safe_dump(const json & j, const char * what) {
+    try {
+        return j.dump();
+    } catch (const json::type_error & e) {
+        fprintf(stderr, "[flash] %s had invalid utf-8, replaced it: %s\n", what, e.what());
+        for (auto & [k, v] : j.items()) {
+            if (!v.is_string()) continue;
+            try {
+                (void) v.dump();
+            } catch (const json::type_error &) {
+                const std::string & s   = v.get_ref<const std::string &>();
+                std::string         hex;
+                char                buf[4];
+                for (unsigned char c : s) {
+                    if (c >= 0x80) {
+                        snprintf(buf, sizeof buf, "%02x ", c);
+                        hex += buf;
+                    }
+                }
+                fprintf(stderr, "[flash] field %s, high bytes: %s\n", k.c_str(), hex.substr(0, 300).c_str());
+            }
+        }
+        return j.dump(-1, ' ', false, json::error_handler_t::replace);
+    }
+}
+
+void json_error(httplib::Response & res, int code, const std::string & message) {
+    res.status = code;
+    res.set_content(json({ { "error", message } }).dump(), "application/json");
+}
+
+struct Models {
+    std::string lm, drafter, dit, decoder, precision;
+    int         loops = 2;
+};
+
+std::string pick_lm(const std::filesystem::path & dir, const std::string & bits) {
+    std::vector<std::string> order;
+    if (bits == "16") order = { "lm.gguf" };
+    else if (bits == "8") order = { "lm-Q8_0.gguf", "lm.gguf" };
+    else if (bits == "4") order = { "lm-Q4_K_M.gguf", "lm-Q8_0.gguf", "lm.gguf" };
+    else order = { "lm.gguf", "lm-Q8_0.gguf", "lm-Q4_K_M.gguf" };
+    for (auto & name : order) {
+        if (std::filesystem::exists(dir / name)) return (dir / name).string();
+    }
+    return "";
+}
+
+struct State {
+    Lm                      lm;
+    Audio                   audio;
+    AudioTok                audiotok;
+    std::unique_ptr<Engine> engine;
+    JobQueue                jobs{ 16 };
+    Models                  models;
+    std::filesystem::path   loras;
+    std::string             version = "0.1.0";
+};
+
+struct LoraPick {
+    std::string name, path;
+    float       scale = 0.0f;
+};
+
+// only plain file names inside the loras folder, with or without the extension
+LoraPick pick_lora(const State & st, const json & j) {
+    LoraPick p;
+    p.name = j.value("lora", std::string());
+    if (p.name.empty()) return p;
+    if (st.loras.empty()) throw std::runtime_error("this server was started without --loras");
+    if (p.name.find_first_of("/\\") != std::string::npos || p.name.find("..") != std::string::npos) throw std::runtime_error("lora must be a file name in the loras folder");
+    for (const char * ext : { "", ".safetensors", ".gguf" }) {
+        const auto f = st.loras / (p.name + ext);
+        if (std::filesystem::is_regular_file(f)) {
+            p.path = f.string();
+            break;
+        }
+    }
+    if (p.path.empty()) throw std::runtime_error("no lora named " + p.name + " in the loras folder");
+    p.scale = (float) std::clamp(j.value("lora_scale", 1.0), 0.0, 2.0);
+    return p;
+}
+
+SongRequest parse_request(const json & j) {
+    SongRequest r;
+    r.caption = j.value("caption", j.value("style", std::string()));
+    r.lyrics  = j.value("lyrics", std::string());
+    if (r.caption.empty()) throw std::runtime_error("caption is required");
+    r.keep_caption = j.value("keep_caption", false);
+    auto num = [&](const char * k) -> std::optional<double> {
+        if (!j.contains(k) || j[k].is_null()) return std::nullopt;
+        if (j[k].is_number()) return j[k].get<double>();
+        if (j[k].is_string() && !j[k].get<std::string>().empty()) return std::stod(j[k].get<std::string>());
+        return std::nullopt;
+    };
+    r.duration     = num("duration");
+    r.max_duration = num("max_duration");
+    r.bpm          = num("bpm");
+    if (r.duration && (*r.duration <= 0)) r.duration.reset();
+    if (r.bpm && (*r.bpm <= 0 || *r.bpm > 300)) throw std::runtime_error("bpm must be between 1 and 300");
+    r.keyscale      = j.value("keyscale", std::string());
+    r.timesignature = j.value("timesignature", std::string());
+    if (j.contains("timesignature") && j["timesignature"].is_number()) r.timesignature = std::to_string(j["timesignature"].get<int>());
+    long long seed = j.value("seed", -1LL);
+    if (seed < 0) seed = (long long) (std::random_device{}() & 0x7fffffff);
+    r.seed  = (uint64_t) seed;
+    r.abc   = j.value("abc", true);
+    r.score = j.value("score", std::string());
+    if (!r.score.empty()) {
+        std::string complete = completed_abc_prefix(r.score + "\n");
+        if (complete.empty()) throw std::runtime_error("the score needs a K: header and at least one complete bar");
+        r.score = complete;
+        for (auto & [k, v] : score_metas(complete)) {
+            if (k == "bpm" && !r.bpm) r.bpm = std::stod(v);
+            if (k == "keyscale" && r.keyscale.empty()) r.keyscale = v;
+            if (k == "timesignature" && r.timesignature.empty()) r.timesignature = v;
+        }
+    }
+    std::string start = j.value("score_start", std::string());
+    if (!start.empty() && r.score.empty()) {
+        start.erase(std::remove(start.begin(), start.end(), '\r'), start.end());
+        std::string complete = completed_abc_prefix(start + "\n");
+        if (complete.empty()) throw std::runtime_error("the score start needs a K: header and at least one complete bar");
+        r.score_start = complete + "\n";
+        for (auto & [k, v] : score_metas(complete)) {
+            if (k == "bpm" && !r.bpm) r.bpm = std::stod(v);
+            if (k == "keyscale" && r.keyscale.empty()) r.keyscale = v;
+            if (k == "timesignature" && r.timesignature.empty()) r.timesignature = v;
+        }
+    }
+    r.sampler = j.value("sampler", std::string("ab3"));
+    if (r.sampler != "ab3" && r.sampler != "euler" && r.sampler != "euler16" && r.sampler != "euler50" && r.sampler != "midpoint") throw std::runtime_error("unknown sampler");
+    r.steps = j.value("steps", r.sampler == "ab3" ? 15 : r.sampler == "euler50" ? 50 : 16);
+    if (r.steps < 1 || r.steps > 100) throw std::runtime_error("steps must be 1 to 100");
+    r.redo = j.value("redo", 16);
+    if (r.redo != 12 && r.redo != 16 && r.redo != 32) throw std::runtime_error("redo must be 12, 16 or 32");
+    r.stream      = j.value("stream", true);
+    r.master      = j.value("master", false);
+    r.music       = j.value("music", true);
+    r.render      = j.value("render", true);
+    r.latents     = j.value("latents", false);
+    r.plan        = j.value("plan", std::string());
+    r.plan_only   = j.value("plan_only", false);
+    r.prior_caption = j.value("prior_caption", std::string());
+    r.prior_lyrics  = j.value("prior_lyrics", std::string());
+    r.prior_plan    = j.value("prior_plan", std::string());
+    r.prior_score   = j.value("prior_score", std::string());
+    if (j.contains("prior_music") && j["prior_music"].is_array())
+        for (auto & v : j["prior_music"]) r.prior_music.push_back(std::clamp(v.get<int>(), 0, 32767));
+    if (j.contains("priors") && j["priors"].is_array())
+        for (auto & p : j["priors"])
+            r.priors.push_back({ p.value("caption", std::string()), p.value("lyrics", std::string()), p.value("plan", std::string()), p.value("score", std::string()) });
+    r.prior_guidance = j.value("prior_guidance", 1.0);
+    r.prior_stages   = j.value("prior_stages", std::string("abc"));
+    if (!r.render || r.plan_only) r.stream = false;
+    if (!r.music) {
+        r.abc    = true;
+        r.stream = false;
+    }
+    r.draft_text  = j.value("draft_text", 7);
+    r.draft_music = j.value("draft_music", 0);
+    r.draft_guided = j.value("draft_guided", true);
+    r.reference   = j.value("reference", std::string());
+    if (j.contains("reference_tokens") && j["reference_tokens"].is_array()) {
+        for (auto & v : j["reference_tokens"]) {
+            char buf[16];
+            snprintf(buf, sizeof(buf), "<|%05d|>", std::clamp(v.get<int>(), 0, 32767));
+            r.reference += buf;
+        }
+    }
+    if (j.contains("vocal_tokens") && j["vocal_tokens"].is_array()) {
+        for (auto & v : j["vocal_tokens"]) r.vocal_tokens.push_back(std::clamp(v.get<int>(), 0, 32767));
+    }
+    r.vocal_scale = j.value("vocal_scale", 1.0f);
+    const bool given_latent = j.contains("prefix_latent") && j["prefix_latent"].is_array();
+    const bool given_yue    = j.contains("prefix_yue") && j["prefix_yue"].is_array();
+    if (j.contains("prefix_tokens") && j["prefix_tokens"].is_array() && (given_latent || given_yue)) {
+        for (auto & v : j["prefix_tokens"]) r.prefix_tokens.push_back(std::clamp(v.get<int>(), 0, 32767));
+        if (given_latent) r.prefix_latent = j["prefix_latent"].get<std::vector<float>>();
+        else r.prefix_yue = j["prefix_yue"].get<std::vector<float>>();
+        r.stream = true;
+    }
+    if (j.contains("suffix_tokens") && j["suffix_tokens"].is_array() && j.contains("suffix_latent") && j["suffix_latent"].is_array()) {
+        for (auto & v : j["suffix_tokens"]) r.suffix_tokens.push_back(std::clamp(v.get<int>(), 0, 32767));
+        r.suffix_latent = j["suffix_latent"].get<std::vector<float>>();
+        if (r.suffix_latent.size() / 128 < r.suffix_tokens.size()) throw std::runtime_error("suffix_latent needs 128 numbers for every suffix token");
+        if (r.suffix_tokens.empty()) throw std::runtime_error("suffix_tokens is empty");
+        if (!r.prefix_yue.empty()) throw std::runtime_error("a repaint needs prefix_latent, not prefix_yue");
+        r.stream = false;
+    }
+    if (j.contains("init_latent") && j["init_latent"].is_array()) {
+        r.init_latent = j["init_latent"].get<std::vector<float>>();
+        r.init_noise  = std::clamp(j.value("init_noise", 0.7f), 0.01f, 1.0f);
+    }
+    if (j.contains("music_tokens") && j["music_tokens"].is_array()) {
+        for (auto & v : j["music_tokens"]) r.tokens.push_back(std::clamp(v.get<int>(), 0, 32767));
+    }
+    r.guidance    = std::clamp(j.value("guidance", 1.0), 0.0, 5.0);
+    r.guidance_null   = j.value("guidance_null", r.guidance_null);
+    r.guidance_keep   = j.value("guidance_keep", r.guidance_keep);
+    r.guidance_exclude = j.value("guidance_exclude", std::string());
+    r.guidance_stages = j.value("guidance_stages", r.guidance_stages);
+    r.reference_guidance = std::clamp(j.value("reference_guidance", 1.0), 0.0, 6.0);
+    r.reference_stages   = j.value("reference_stages", r.reference_stages);
+    r.reference_lyrics   = j.value("reference_lyrics", std::string());
+    r.reference_hide     = std::clamp(j.value("reference_hide", 0.0), 0.0, 120.0);
+    if (j.contains("sampling") && j["sampling"].is_object()) {
+        auto defaults = default_sampling();
+        for (auto & [stage, values] : j["sampling"].items()) {
+            if (!defaults.count(stage) || !values.is_object()) continue;
+            StageSampling s = defaults[stage];
+            s.temperature   = std::clamp(values.value("temperature", s.temperature), 0.05, 2.0);
+            s.top_k         = std::clamp(values.value("top_k", s.top_k), 1, 1000);
+            s.top_p         = std::clamp(values.value("top_p", s.top_p), 0.01, 1.0);
+            s.penalty       = std::clamp(values.value("penalty", s.penalty), 1.0, 2.0);
+            s.window        = std::clamp(values.value("window", s.window), 0, 100);
+            r.sampling[stage] = s;
+        }
+    }
+    return r;
+}
+
+void run_song(State & st, Job & job, SongRequest req, LoraPick lora) {
+    SongCallbacks cb;
+    cb.progress  = [&job](const std::string & stage, int done, int total) { job.set_progress(stage, done, total); };
+    cb.cancelled = [&job] { return job.cancel.load(); };
+    cb.scored    = [&job](const std::string & abc) { job.set_plan(abc); };
+    // stream chunks go out in about 4 second pieces so the player can start early
+    std::vector<float> buffer;
+    const size_t       piece = SAMPLE_RATE * 4;
+    cb.audio = [&](const float * pcm, size_t frames) {
+        if (!req.stream) return;
+        buffer.insert(buffer.end(), pcm, pcm + frames * 2);
+        while (buffer.size() / 2 >= piece) {
+            job.add_chunk(wav16(buffer.data(), piece), (double) piece / SAMPLE_RATE);
+            buffer.erase(buffer.begin(), buffer.begin() + piece * 2);
+        }
+    };
+    try {
+        auto started = std::chrono::steady_clock::now();
+        std::string err;
+        if (!st.lm.use_lora(lora.path, lora.scale, &err)) throw std::runtime_error(err);
+        SongResult out = st.engine->run(req, cb);
+        if (req.stream && !buffer.empty()) job.add_chunk(wav16(buffer.data(), buffer.size() / 2), (double) (buffer.size() / 2) / SAMPLE_RATE);
+        double gain = 1.0;
+        if (req.master && !out.pcm.empty()) {
+            job.set_progress("master", 0, 1);
+            gain = track_gain(out.pcm);
+            soft_clip(out.pcm, (float) gain);
+        } else {
+            // raw decoder audio, only a plain volume drop when it would clip the file
+            float peak = 0;
+            for (float v : out.pcm) peak = std::max(peak, std::fabs(v));
+            if (peak > 0.999f) {
+                gain = 0.999 / peak;
+                for (float & v : out.pcm) v *= (float) gain;
+            }
+        }
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        const size_t frames  = out.pcm.size() / 2;
+        json meta = json::object();
+        for (auto & [k, v] : out.metadata) meta[k] = v;
+        json summary = {
+            { "seed", req.seed },
+            { "plan", out.plan },
+            { "abc", out.abc },
+            { "metadata", meta },
+            { "caption", out.caption_used },
+            { "language", out.language },
+            { "duration", out.duration_seconds },
+            { "audio_seconds", (double) frames / SAMPLE_RATE },
+            { "audio_offset", out.audio_offset },
+            { "music_tokens", out.music_tokens.size() },
+            { "plan_attempts", out.plan_attempts },
+            { "warnings", out.warnings },
+            { "seconds", seconds },
+            { "gain_db", 20 * std::log10(gain) },
+            { "precision", st.models.precision },
+            { "lora", lora.name },
+            { "lora_scale", lora.scale },
+        };
+        std::string body;
+        body += part("audio", "audio/wav", wav16(out.pcm.data(), frames));
+        body += part("result", "application/json", safe_dump(summary, "song result"));
+        json codes = out.music_tokens;
+        body += part("codes", "application/json", codes.dump());
+        if (req.latents) body += part("latent", "application/octet-stream", std::string((const char *) out.latent.data(), out.latent.size() * sizeof(float)));
+        body += std::string("--") + BOUNDARY + "--\r\n";
+        fprintf(stderr, "[flash] song done: %.1f s of audio in %.1f s\n", (double) frames / SAMPLE_RATE, seconds);
+        job.finish(body, std::string("multipart/mixed; boundary=") + BOUNDARY);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "[flash] song failed: %s\n", e.what());
+        job.fail(job.cancel.load() ? "cancelled" : e.what());
+    }
+}
+
+void register_routes(runo::Routes & svr, State & st) {
+    svr.Post("/synth", [&st](const httplib::Request & req, httplib::Response & res) {
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (...) {
+            return json_error(res, 400, "the request is not json");
+        }
+        SongRequest song;
+        LoraPick    lora;
+        try {
+            song = parse_request(body);
+            lora = pick_lora(st, body);
+        } catch (const std::exception & e) {
+            return json_error(res, 400, e.what());
+        }
+        auto job = st.jobs.create("synth");
+        st.jobs.push(job, [&st, song, lora](Job & jb) { run_song(st, jb, song, lora); });
+        res.set_content(json({ { "id", job->id } }).dump(), "application/json");
+    });
+    // experiments: sample straight from a full prompt, text or music tokens
+    svr.Post("/raw", [&st](const httplib::Request & req, httplib::Response & res) {
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (...) {
+            return json_error(res, 400, "the request is not json");
+        }
+        if (!body.contains("prompt") || !body["prompt"].is_string()) return json_error(res, 400, "prompt is required");
+        LoraPick lora;
+        try {
+            lora = pick_lora(st, body);
+        } catch (const std::exception & e) {
+            return json_error(res, 400, e.what());
+        }
+        auto job = st.jobs.create("raw");
+        st.jobs.push(job, [&st, body, lora](Job & jb) {
+            try {
+                std::string err;
+                if (!st.lm.use_lora(lora.path, lora.scale, &err)) throw std::runtime_error(err);
+                const int first = st.lm.token_id("<|00000|>"), last = st.lm.token_id("<|32767|>");
+                const int eos = st.lm.token_id("<|endoftext|>"), end = st.lm.token_id("<|im_end|>");
+                const std::string mode = body.value("mode", std::string("text"));
+                Recipe r;
+                r.seed        = body.value("seed", (uint64_t) 0);
+                r.limit       = std::clamp(body.value("max_tokens", 512), 1, 16000);
+                r.temperature = std::clamp(body.value("temperature", 0.7), 0.05, 2.0);
+                r.top_k       = std::clamp(body.value("top_k", 30), 1, 1000);
+                r.top_p       = std::clamp(body.value("top_p", 0.9), 0.01, 1.0);
+                r.penalty     = std::clamp(body.value("penalty", 1.0), 1.0, 2.0);
+                r.window      = std::clamp(body.value("window", 0), 0, 100);
+                if (mode == "music") {
+                    r.allow_first = first;
+                    r.allow_last  = last;
+                } else if (mode == "text") {
+                    r.block_first = first;
+                    r.block_last  = last;
+                }
+                r.stops = { eos };
+                if (end >= 0 && end != eos) r.stops.push_back(end);
+                std::string      text;
+                std::vector<int> codes;
+                int              produced = 0;
+                auto on_token = [&](int token, const std::string & piece) {
+                    if (token >= first && token <= last) codes.push_back(token - first);
+                    text += piece;
+                    if (++produced % 16 == 0) jb.set_progress("raw", produced, r.limit);
+                    return true;
+                };
+                SampleResult out = st.lm.sample(r, st.lm.tokenize(body["prompt"].get<std::string>()), on_token, [&jb] { return jb.cancel.load(); });
+                json result = { { "text", text }, { "tokens", produced }, { "codes", codes }, { "stopped", out.end == SampleEnd::Stop } };
+                jb.finish(safe_dump(result, "raw result"), "application/json");
+            } catch (const std::exception & e) {
+                jb.fail(e.what());
+            }
+        });
+        res.set_content(json({ { "id", job->id } }).dump(), "application/json");
+    });
+    svr.Get("/job", [&st](const httplib::Request & req, httplib::Response & res) {
+        auto job = st.jobs.find(req.get_param_value("id"));
+        if (!job) return json_error(res, 404, "unknown job");
+        if (req.has_param("chunk")) {
+            std::string body;
+            long        index = std::strtol(req.get_param_value("chunk").c_str(), nullptr, 10);
+            if (index < 0 || !job->chunk((size_t) index, body)) return json_error(res, 404, "chunk not ready");
+            res.set_content(body, "audio/wav");
+            return;
+        }
+        if (req.get_param_value("result") == "1") {
+            if (job->status.load() != JobStatus::Done) return json_error(res, 404, "result not ready");
+            res.set_content(job->result_body, job->result_mime);
+            return;
+        }
+        res.set_content(job->status_json(), "application/json");
+    });
+    svr.Post("/job", [&st](const httplib::Request & req, httplib::Response & res) {
+        auto job = st.jobs.find(req.get_param_value("id"));
+        if (!job) return json_error(res, 404, "unknown job");
+        if (req.get_param_value("cancel") != "1") return json_error(res, 400, "unknown action");
+        job->cancel.store(true);
+        res.set_content("{\"ok\":true}", "application/json");
+    });
+    svr.Post("/translate", [&st](const httplib::Request & req, httplib::Response & res) {
+        if (!st.audio.has_translator()) return json_error(res, 400, "translator.gguf is not installed");
+        if (req.body.empty() || req.body.size() % (64 * sizeof(float))) return json_error(res, 400, "the body must be raw f32 [frames * 64]");
+        std::vector<float> yue(req.body.size() / sizeof(float));
+        memcpy(yue.data(), req.body.data(), req.body.size());
+        std::vector<float> latent = st.audio.translate(yue);
+        res.set_content(std::string((const char *) latent.data(), latent.size() * sizeof(float)), "application/octet-stream");
+    });
+    svr.Post("/encode", [&st](const httplib::Request & req, httplib::Response & res) {
+        if (!st.audio.has_encoder()) return json_error(res, 400, "encoder.gguf is not installed");
+        if (req.body.empty() || req.body.size() % (2 * sizeof(float))) return json_error(res, 400, "the body must be raw f32 interleaved stereo at 48 khz");
+        std::vector<float> pcm(req.body.size() / sizeof(float));
+        memcpy(pcm.data(), req.body.data(), req.body.size());
+        std::vector<float> latent = st.audio.encode(std::move(pcm));
+        res.set_content(std::string((const char *) latent.data(), latent.size() * sizeof(float)), "application/octet-stream");
+    });
+    // body: u32 little endian length, a json header with caption and lyrics, then the flash latent as raw f32 [frames * 128]
+    svr.Post("/tokenize", [&st](const httplib::Request & req, httplib::Response & res) {
+        if (!st.audiotok.available() || !st.audio.has_projector()) return json_error(res, 400, "the audio tokenizer is not installed");
+        uint32_t head = 0;
+        if (req.body.size() < 4) return json_error(res, 400, "the body is empty");
+        memcpy(&head, req.body.data(), 4);
+        const size_t rest = req.body.size() - 4;
+        if (head > rest || (rest - head) % (LATENT_DIM * sizeof(float)) || rest == head) return json_error(res, 400, "the body must be a json header and a raw f32 latent");
+        json meta = json::parse(req.body.substr(4, head), nullptr, false);
+        if (meta.is_discarded() || !meta.is_object()) return json_error(res, 400, "the header is not json");
+        std::vector<float> latent((rest - head) / sizeof(float));
+        memcpy(latent.data(), req.body.data() + 4 + head, rest - head);
+        std::vector<float>       slot;
+        const std::vector<float> rows = st.audio.project(latent, &slot);
+        std::string              err;
+        const std::vector<int>   codes = st.audiotok.run(rows, slot, meta.value("caption", ""), meta.value("lyrics", ""), &err);
+        if (codes.empty()) return json_error(res, 500, err.empty() ? "the audio tokenizer failed" : err);
+        res.set_content(json{ { "codes", codes }, { "frames", codes.size() } }.dump(), "application/json");
+    });
+    svr.Get("/health", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
+    svr.Get("/props", [&st](const httplib::Request &, httplib::Response & res) {
+        json loras = json::array();
+        std::error_code ec;
+        if (!st.loras.empty()) {
+            for (auto & e : std::filesystem::directory_iterator(st.loras, ec)) {
+                const auto ext = e.path().extension().string();
+                if (e.is_regular_file() && (ext == ".safetensors" || ext == ".gguf")) loras.push_back(e.path().filename().string());
+            }
+        }
+        json j = {
+            { "loras", loras },
+            { "lora_runtime", !st.loras.empty() },
+            { "version", st.version },
+            { "model", "ace-music-v1-flash" },
+            { "device", st.audio.device() },
+            { "decoder_device", st.audio.decoder_device() },
+            { "guidance", st.lm.guide_lanes() > 0 },
+            { "guide_lanes", st.lm.guide_lanes() },
+            { "precision", st.models.precision },
+            { "drafter", st.lm.has_drafter() },
+            { "translator", st.audio.has_translator() },
+            { "encoder", st.audio.has_encoder() },
+            { "audiotok", st.audiotok.available() && st.audio.has_projector() },
+            { "audiotok_version", st.audiotok.version() },
+            { "loops", st.models.loops },
+            { "max_batch", 1 },
+            { "pending", st.jobs.pending() },
+        };
+        res.set_content(j.dump(), "application/json");
+    });
+}
+
+std::string arg(int argc, char ** argv, const char * name, const std::string & fallback = "") {
+    for (int i = 1; i + 1 < argc; i++) {
+        if (!strcmp(argv[i], name)) return argv[i + 1];
+    }
+    return fallback;
+}
+
+bool flag(int argc, char ** argv, const char * name) {
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], name)) return true;
+    }
+    return false;
+}
+
+std::unique_ptr<State> g_state;
+
+}  // namespace
+
+namespace flash::server {
+
+int start(int argc, char ** argv, runo::Routes & svr) {
+    if (flag(argc, argv, "--help") || arg(argc, argv, "--models").empty()) {
+        fprintf(stderr,
+                "flash-server: ACE Music v1 Flash over HTTP\n\n"
+                "Usage: flash-server --models <gguf dir> [--bits 16|8|4] [--lm <file in the dir>] [--loras <dir>] [--loop-depth 1|2|3] [--no-drafter] [--lm-gpu-layers 999] [--audiotok-gpu-layers 999] [--audiotok-keep] [--context 24576] [--device CUDA0] [--decoder-device CUDA1] [--host 127.0.0.1] [--port 8095]\n\n"
+                "Based on ACE Music v1 Flash, https://acemusic.ai\n");
+        return flag(argc, argv, "--help") ? 0 : 1;
+    }
+    std::filesystem::path dir = arg(argc, argv, "--models");
+    g_state                   = std::make_unique<State>();
+    State &           st      = *g_state;
+    const std::string lm_file = arg(argc, argv, "--lm");
+    st.models.lm      = !lm_file.empty() && std::filesystem::exists(dir / lm_file) ? (dir / lm_file).string() : pick_lm(dir, arg(argc, argv, "--bits"));
+    st.loras          = arg(argc, argv, "--loras");
+    st.models.dit     = (dir / "dit.gguf").string();
+    st.models.decoder = (dir / "decoder.gguf").string();
+    if (!flag(argc, argv, "--no-drafter")) {
+        for (const char * name : { "drafter-Q8_0.gguf", "drafter.gguf" }) {
+            if (std::filesystem::exists(dir / name)) {
+                st.models.drafter = (dir / name).string();
+                break;
+            }
+        }
+    }
+    if (st.models.lm.empty() || !std::filesystem::exists(st.models.dit) || !std::filesystem::exists(st.models.decoder)) {
+        fprintf(stderr, "flash-server: %s needs lm.gguf (or a quantized one), dit.gguf and decoder.gguf\n", dir.string().c_str());
+        return 1;
+    }
+    const std::string depth = arg(argc, argv, "--loop-depth", "2");
+    if (depth != "1" && depth != "2" && depth != "3") {
+        fprintf(stderr, "flash-server: --loop-depth must be 1, 2 or 3\n");
+        return 1;
+    }
+    st.models.loops = std::atoi(depth.c_str());
+    // the patched llama reads this at load for the lm and the drafter taps
+#ifdef _WIN32
+    _putenv_s("ACEMUSIC_LOOP_DEPTH", depth.c_str());
+#else
+    setenv("ACEMUSIC_LOOP_DEPTH", depth.c_str(), 1);
+#endif
+    std::string err;
+    LmOptions   lo;
+    lo.model   = st.models.lm;
+    lo.drafter = st.models.drafter;
+    lo.device  = arg(argc, argv, "--lm-device", arg(argc, argv, "--device"));
+    lo.threads = std::atoi(arg(argc, argv, "--threads", "-1").c_str());
+    lo.batch   = std::atoi(arg(argc, argv, "--batch", "512").c_str());
+    // 0 keeps the lm in system ram so a small card only holds the dit and decoder
+    lo.gpu_layers = std::atoi(arg(argc, argv, "--lm-gpu-layers", "999").c_str());
+    lo.context    = std::max(2048, std::atoi(arg(argc, argv, "--context", "24576").c_str()));
+    if (!st.lm.load(lo, &err)) {
+        fprintf(stderr, "flash-server: %s\n", err.c_str());
+        return 1;
+    }
+    st.models.precision = std::filesystem::path(st.models.lm).stem().string();
+    if (!st.audio.load(st.models.dit, st.models.decoder, arg(argc, argv, "--device"), &err, arg(argc, argv, "--decoder-device"))) {
+        fprintf(stderr, "flash-server: %s\n", err.c_str());
+        return 1;
+    }
+    if (std::filesystem::exists(dir / "translator.gguf") && !st.audio.load_translator((dir / "translator.gguf").string())) {
+        fprintf(stderr, "flash-server: translator.gguf could not be loaded, continuing without it\n");
+    }
+    if (std::filesystem::exists(dir / "encoder.gguf") && !st.audio.load_encoder((dir / "encoder.gguf").string())) {
+        fprintf(stderr, "flash-server: encoder.gguf could not be loaded, continuing without it\n");
+    }
+    // the audio tokenizer lm loads on its first /tokenize, only the small projector loads now
+    if (std::filesystem::exists(dir / "lm-audiotok.gguf") && std::filesystem::exists(dir / "audiotok-proj.gguf")) {
+        const int layers = std::atoi(arg(argc, argv, "--audiotok-gpu-layers", "999").c_str());
+        if (st.audio.load_projector((dir / "audiotok-proj.gguf").string())) st.audiotok.configure((dir / "lm-audiotok.gguf").string(), layers, lo.threads, flag(argc, argv, "--audiotok-keep"), lo.device);
+        else fprintf(stderr, "flash-server: audiotok-proj.gguf could not be loaded, continuing without the audio tokenizer\n");
+    }
+    try {
+        st.engine = std::make_unique<Engine>(st.lm, st.audio);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "flash-server: %s\n", e.what());
+        return 1;
+    }
+    register_routes(svr, st);
+    fprintf(stderr, "flash-server %s ready, lm %s (%s)%s, dit on %s, decoder on %s. Based on ACE Music v1 Flash, https://acemusic.ai\n", st.version.c_str(),
+            st.models.lm.c_str(), st.models.precision.c_str(), st.models.drafter.empty() ? "" : " with drafter", st.audio.device().c_str(), st.audio.decoder_device().c_str());
+    return 0;
+}
+
+void stop() {
+    if (!g_state) return;
+    g_state->jobs.stop();
+    g_state.reset();
+}
+
+}  // namespace flash::server
