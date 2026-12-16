@@ -15,6 +15,7 @@ struct LmOptions {
     int         gpu_layers = 999;
     int         threads    = -1;
     int         batch      = 512;  // prompt tokens per pass
+    int         slots      = 1;    // songs that can sample at once, their steps share one decode
     bool        vocab_only = false;
 };
 
@@ -73,9 +74,12 @@ class Lm {
     int              guide_lanes() const;  // how many negative lanes fit next to the prompt
     int              context() const;      // tokens one lane holds
     bool             use_lora(const std::string & path, float scale, std::string * err);  // empty path or scale 0 turns it off
-    void             hide_reference(const ReferenceHide & h);  // applies to the next sample call
+    int              slots() const;
+    int              take_slot();          // waits for a free one
+    void             give_slot(int slot);
+    void             hide_reference(const ReferenceHide & h, int slot = 0);  // applies to the next sample call
     long long        hidden_cells();  // attention mask cells hidden since the last call
-    SampleResult     sample(const Recipe & r, const std::vector<int> & ids, const TokenFn & on_token, const CancelFn & cancelled, const std::vector<Lane> & lanes = {});
+    SampleResult     sample(const Recipe & r, const std::vector<int> & ids, const TokenFn & on_token, const CancelFn & cancelled, const std::vector<Lane> & lanes = {}, int slot = 0);
     // log probability of every token from `from` on, normalized over first..last only (first -1 is the whole vocab), empty when cancelled or failed
     std::vector<float> score(const std::vector<int> & ids, size_t from, int first, int last, const CancelFn & cancelled = {});
 
