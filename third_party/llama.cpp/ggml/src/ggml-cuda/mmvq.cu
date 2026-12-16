@@ -479,6 +479,10 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 
 static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
     if (table_id == MMVQ_PARAMETERS_GENERIC) {
+        // volta single token rows want fewer warps, more blocks in flight beat a longer k loop
+        if (ncols_dst == 1 && !small_k && halve_iters) {
+            return 2;
+        }
         switch (ncols_dst) {
             case 1:
             case 2:
@@ -1261,6 +1265,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     // Whether doubling nwarps pays off on the ncols_dst == 1 path, where K sets the K loop trip count.
     const auto should_halve_iters = [&] {
+        static const int volta_wide = getenv("GGML_CUDA_VOLTA_MMVQ") ? atoi(getenv("GGML_CUDA_VOLTA_MMVQ")) : 1;
+        if (table_id == MMVQ_PARAMETERS_GENERIC && cc == GGML_CUDA_CC_VOLTA && volta_wide && !has_ids) {
+            return blocks_per_row_x >= volta_wide * 64;
+        }
         if (table_id != MMVQ_PARAMETERS_GB10) {
             return false;
         }
