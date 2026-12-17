@@ -62,6 +62,7 @@ runo.cpp only exists because of these projects:
 - [Yue2-WannabeTokenizer](https://huggingface.co/ManyOtherFunctions/Yue2-WannabeTokenizer) by ManyOtherFunctions, the audio to YuE2 token head
 - [ACE-Music-V1-Flash-utils](https://huggingface.co/romananderson/ACE-Music-V1-Flash-utils) by romananderson (Apache-2.0), the AceSpecEncoderV2 that turns real audio into Flash latents
 - [ACE-Music-v1-Flash-MS2-Latent-Encoder](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-MS2-Latent-Encoder) by mcnameface (Apache-2.0 code, weights under the ACE Music v1 Flash Community License), the MS2 encoder Flash prefers over AceSpecEncoderV2
+- [ACE-Music-v1-Flash-hissyfilter](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-hissyfilter) by mcnameface (Apache-2.0 code, weights under the ACE Music v1 Flash Community License), the optional hiss filter on finished Flash songs
 - [BS-RoFormer](https://github.com/lucidrains/BS-RoFormer) by Phil Wang and the UVR and MSST communities for the separation checkpoints
 - [cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [yyjson](https://github.com/ibireme/yyjson), [minimp3](https://github.com/lieff/minimp3) and [dr_libs](https://github.com/mackron/dr_libs)
 
