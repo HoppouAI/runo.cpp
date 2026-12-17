@@ -369,6 +369,7 @@ SongRequest parse_request(const json & j) {
     r.music       = j.value("music", true);
     r.render      = j.value("render", true);
     r.latents     = j.value("latents", false);
+    r.dehiss      = std::clamp(j.value("dehiss", 0.0f), 0.0f, 3.0f);
     r.plan        = j.value("plan", std::string());
     r.plan_only   = j.value("plan_only", false);
     r.prior_caption = j.value("prior_caption", std::string());
@@ -530,6 +531,11 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora, Outside out
         SongResult out = st.engine->run(req, cb);
         if (req.stream && !buffer.empty()) job.add_chunk(wav16(buffer.data(), buffer.size() / 2), (double) (buffer.size() / 2) / SAMPLE_RATE);
         double gain = 1.0;
+        // the hiss is the flash decoder's, yue2 renders and the streamed preview go out as they are
+        if (req.dehiss > 0.0f && !via_yue2 && !out.pcm.empty() && st.audio.has_hissy()) {
+            job.set_progress("dehiss", 0, 1);
+            st.audio.dehiss(out.pcm, req.dehiss);
+        }
         if (req.master && !out.pcm.empty()) {
             job.set_progress("master", 0, 1);
             gain = track_gain(out.pcm);
@@ -772,6 +778,15 @@ void register_routes(runo::Routes & svr, State & st) {
         std::vector<float> latent = st.audio.encode(std::move(pcm));
         res.set_content(std::string((const char *) latent.data(), latent.size() * sizeof(float)), "application/octet-stream");
     });
+    svr.Post("/dehiss", [&st](const httplib::Request & req, httplib::Response & res) {
+        if (!st.audio.has_hissy()) return json_error(res, 400, "hissyfilter.gguf is not installed");
+        if (req.body.empty() || req.body.size() % (2 * sizeof(float))) return json_error(res, 400, "the body must be raw f32 interleaved stereo at 48 khz");
+        const float        strength = std::clamp((float) std::atof(req.has_param("strength") ? req.get_param_value("strength").c_str() : "1"), 0.0f, 3.0f);
+        std::vector<float> pcm(req.body.size() / sizeof(float));
+        memcpy(pcm.data(), req.body.data(), req.body.size());
+        st.audio.dehiss(pcm, strength);
+        res.set_content(std::string((const char *) pcm.data(), pcm.size() * sizeof(float)), "application/octet-stream");
+    });
     // body: u32 little endian length, a json header with caption and lyrics, then the flash latent as raw f32 [frames * 128]
     svr.Post("/tokenize", [&st](const httplib::Request & req, httplib::Response & res) {
         if (!st.audiotok.available() || !st.audio.has_projector()) return json_error(res, 400, "the audio tokenizer is not installed");
@@ -820,6 +835,7 @@ void register_routes(runo::Routes & svr, State & st) {
             { "translator", st.audio.has_translator() },
             { "encoder", st.audio.has_encoder() },
             { "encoder_name", st.audio.encoder_name() },
+            { "dehiss", st.audio.has_hissy() },
             { "audiotok", st.audiotok.available() && st.audio.has_projector() },
             { "audiotok_version", st.audiotok.version() },
             { "loops", st.models.loops },
@@ -963,6 +979,9 @@ int start(int argc, char ** argv, runo::Routes & svr) {
     }
     if (std::filesystem::exists(dir / "encoder-ms2.gguf") && !st.audio.load_ms2((dir / "encoder-ms2.gguf").string())) {
         fprintf(stderr, "flash-server: encoder-ms2.gguf could not be loaded, continuing without it\n");
+    }
+    if (std::filesystem::exists(dir / "hissyfilter.gguf") && !st.audio.load_hissy((dir / "hissyfilter.gguf").string())) {
+        fprintf(stderr, "flash-server: hissyfilter.gguf could not be loaded, continuing without it\n");
     }
     // the audio tokenizer lm loads on its first /tokenize, only the small projector loads now
     if (std::filesystem::exists(dir / "lm-audiotok.gguf") && std::filesystem::exists(dir / "audiotok-proj.gguf")) {

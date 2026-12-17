@@ -4,6 +4,7 @@
 #include "audio-decoder.h"
 #include "audio-projector.h"
 #include "dit-generate.h"
+#include "hissyfilter.h"
 #include "ms2-encoder.h"
 #include "spec-encoder.h"
 #include "translator.h"
@@ -45,6 +46,7 @@ struct Audio::Impl {
     Translator   translator;
     SpecEncoder    encoder;
     Ms2Encoder     ms2;
+    Hissyfilter    hissy;
     AudioProjector projector;
     TextCache      prompts, lyrics;
     bool         loaded = false;
@@ -89,6 +91,7 @@ Audio::~Audio() {
     translator_free(&d->translator);
     spec_encoder_free(&d->encoder);
     ms2_encoder_free(&d->ms2);
+    hissy_free(&d->hissy);
     audio_projector_free(&d->projector);
     if (d->loaded) {
         audio_decoder_free(&d->decoder);
@@ -175,6 +178,23 @@ bool Audio::load_ms2(const std::string & path) {
 
 bool Audio::has_encoder() const {
     return d->encoder.loaded || d->ms2.loaded;
+}
+
+bool Audio::load_hissy(const std::string & path) {
+    std::lock_guard<std::mutex> lock(d->mutex);
+    return d->hissy.loaded || hissy_load(&d->hissy, path.c_str());
+}
+
+bool Audio::has_hissy() const {
+    return d->hissy.loaded;
+}
+
+void Audio::dehiss(std::vector<float> & pcm, float strength) {
+    std::lock_guard<std::mutex> lock(d->mutex);
+    const auto                  started = std::chrono::steady_clock::now();
+    hissy_run(&d->hissy, pcm, strength);
+    fprintf(stderr, "[flash] hissyfilter at %.2f on %.1f s of audio in %.1f s\n", strength, (double) pcm.size() / 2 / SAMPLE_RATE,
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
 }
 
 std::string Audio::encoder_name() const {

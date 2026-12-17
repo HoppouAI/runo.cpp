@@ -62,6 +62,7 @@ struct SongRequest {
     bool        music   = true;
     bool        render  = true;   // false returns the music tokens without making audio
     bool        latents = false;  // also return the dit's latent
+    float       dehiss  = 0.0f;   // hissyfilter strength on the finished song, 0 is off
     int         draft_text = 7, draft_music = 0;
     bool        draft_guided = true;  // the drafter keeps running when guidance lanes are on
     double      guidance = 1.0;                      // lm guidance scale, 1 is off

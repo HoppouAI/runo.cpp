@@ -51,6 +51,9 @@ class Audio {
     bool               load_ms2(const std::string & path);  // preferred over the v2 encoder when both are in
     bool               has_encoder() const;
     std::string        encoder_name() const;
+    bool               load_hissy(const std::string & path);
+    bool               has_hissy() const;
+    void               dehiss(std::vector<float> & pcm, float strength);  // interleaved stereo 48 khz in place
     // interleaved stereo 48 khz pcm in, flash latent [frames, 128] out
     std::vector<float> encode(std::vector<float> pcm);
     bool               load_projector(const std::string & path);
