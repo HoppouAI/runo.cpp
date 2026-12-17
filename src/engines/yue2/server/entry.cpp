@@ -69,14 +69,12 @@ bool render_codes(const runo::CodecRender & r, std::string * err) {
         for (size_t i = 0; i < frames; i++) stereo[i * 2] = stereo[i * 2 + 1] = a.samples[i * (size_t) a.channels];
         r.audio(stereo.data(), frames);
     };
-    std::lock_guard<std::mutex> lock(g_state->service.work_mutex());
-    RunOutput                   out;
-    return g_state->service.generate(request, r.model, cb, out, err);
+    return g_state->service.stream_codes(request, r.model, cb, err);
 }
 
 // for other engines: everything goes unless a job holds the service
 size_t release_idle() {
-    std::unique_lock<std::mutex> lock(g_state->service.work_mutex(), std::try_to_lock);
+    std::unique_lock<std::shared_mutex> lock(g_state->service.work_mutex(), std::try_to_lock);
     if (!lock.owns_lock() || !g_state->service.any_loaded()) return 0;
     const size_t before = runo::memory_free(g_state->service.options().device);
     g_state->service.unload_all();

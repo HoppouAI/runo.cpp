@@ -74,7 +74,7 @@ Callbacks job_callbacks(Job & job) {
 }
 
 void run_generate(ServerState & st, Job & job, Request request, std::string model, bool multipart) {
-    std::lock_guard<std::mutex> lock(st.service.work_mutex());
+    std::lock_guard<std::shared_mutex> lock(st.service.work_mutex());
     RunOutput                   out;
     std::string                 err;
     job.set_progress("load", 0, 0);
@@ -97,7 +97,7 @@ void run_generate(ServerState & st, Job & job, Request request, std::string mode
 }
 
 void run_generate_batch(ServerState & st, Job & job, std::vector<Request> requests, std::string model, bool multipart) {
-    std::lock_guard<std::mutex> lock(st.service.work_mutex());
+    std::lock_guard<std::shared_mutex> lock(st.service.work_mutex());
     std::vector<RunOutput>      outs;
     std::string                 err;
     job.set_progress("load", 0, 0);
@@ -203,7 +203,7 @@ void handle_transcribe(ServerState & st, const httplib::Request & req, httplib::
     auto job = st.jobs.create("transcribe");
     LOG_INFO("job %s created (transcribe, %.1f s)", job->id.c_str(), audio.seconds());
     st.jobs.push(job, [&st, audio, tr](Job & jb) {
-        std::lock_guard<std::mutex> lock(st.service.work_mutex());
+        std::lock_guard<std::shared_mutex> lock(st.service.work_mutex());
         sheetsage::Transcription    result;
         std::string                 e;
         auto progress = [&jb](const sheetsage::Progress & p) { jb.set_progress(p.stage, p.tokens ? p.tokens : p.window, p.windows); };
@@ -226,7 +226,7 @@ void handle_tokenize(ServerState & st, const httplib::Request & req, httplib::Re
     auto job = st.jobs.create("tokenize");
     LOG_INFO("job %s created (tokenize, %.1f s)", job->id.c_str(), audio.seconds());
     st.jobs.push(job, [&st, audio, model](Job & jb) {
-        std::lock_guard<std::mutex> lock(st.service.work_mutex());
+        std::lock_guard<std::shared_mutex> lock(st.service.work_mutex());
         std::vector<int32_t>        codes;
         int                         frame_hz = 0;
         std::string                 e;
@@ -254,7 +254,7 @@ void handle_vae(ServerState & st, const httplib::Request & req, httplib::Respons
         auto job = st.jobs.create("vae_encode");
         LOG_INFO("job %s created (vae encode, %.1f s)", job->id.c_str(), audio.seconds());
         st.jobs.push(job, [&st, audio](Job & jb) {
-            std::lock_guard<std::mutex> lock(st.service.work_mutex());
+            std::lock_guard<std::shared_mutex> lock(st.service.work_mutex());
             std::vector<float>          latents;
             std::string                 e;
             jb.set_progress("vae_encode", 0, 1);
@@ -271,7 +271,7 @@ void handle_vae(ServerState & st, const httplib::Request & req, httplib::Respons
     auto               job     = st.jobs.create("vae_decode");
     LOG_INFO("job %s created (vae decode, %zu frames)", job->id.c_str(), latents.size() / 64);
     st.jobs.push(job, [&st, latents, format, bitrate](Job & jb) {
-        std::lock_guard<std::mutex> lock(st.service.work_mutex());
+        std::lock_guard<std::shared_mutex> lock(st.service.work_mutex());
         Audio                       audio;
         std::string                 e;
         auto progress = [&jb](int done, int total) { jb.set_progress("decode", done, total); };

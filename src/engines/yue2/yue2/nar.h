@@ -24,6 +24,7 @@ struct NarOptions {
     bool                         soft       = true;     // the hold fades out across the overlap instead of letting go at once
     int                          lookahead  = 0;        // frames past each piece it also renders and drops, so its tail has context
     bool                         er_sde     = false;    // stochastic er sde solver instead of the midpoint ode, one forward per step
+    int                          cache      = 2;        // kv cache the pieces render in, streams running together each get their own
 };
 
 // renders codec tokens piece by piece as they arrive, each piece crossfades into the one before it
@@ -31,8 +32,8 @@ class PieceRenderer {
   public:
     PieceRenderer(MotEngine & engine, const std::vector<int32_t> & prefix, const NarOptions & options, uint64_t seed);
 
-    // renders every full piece the codec so far allows, and the rest too when final is set
-    bool feed(const std::vector<int32_t> & codec, bool final, const CancelFn & cancelled, std::string * err);
+    // renders every full piece the codec so far allows, and the rest too when final is set, limit caps the pieces per call
+    bool feed(const std::vector<int32_t> & codec, bool final, const CancelFn & cancelled, std::string * err, int limit = 0);
 
     int                        next() const { return next_; }        // first frame of the next piece
     int                        needed() const { return next_ + size_ + look_; }  // codec frames before the next piece can render

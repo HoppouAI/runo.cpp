@@ -258,6 +258,18 @@ const char * phase_label(Phase phase) {
 
 }  // namespace
 
+int MotEngine::stream_cache(int slot) {
+    const int index = slot <= 0 ? 2 : 3 + 3 * MAX_LANES + slot;
+    while ((int) caches_.size() <= index) {
+        caches_.push_back(std::make_unique<KvCache>());
+    }
+    return index;
+}
+
+void MotEngine::free_cache(int index) {
+    if (index >= 0 && index < (int) caches_.size()) caches_[(size_t) index]->free();
+}
+
 int MotEngine::lane_cache(int lane, int which) {
     // third runs sit after every lane's pair so the old cache numbers (and cache 2 for streaming) stay put
     int index = which == 2 ? 3 + 2 * (MAX_LANES - 1) + lane : lane == 0 ? which : 3 + 2 * (lane - 1) + which;

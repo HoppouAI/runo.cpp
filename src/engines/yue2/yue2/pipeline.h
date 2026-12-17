@@ -89,6 +89,8 @@ struct StageOverrides {
     std::string                  blend_abc;                // score and lyrics of the run without the reference
     std::string                  blend_lyrics;
     std::vector<ActiveSlider>    sliders;                  // composing stage adapters, the renderer never runs them
+    int                          stream_slot = 0;          // which stream cache a fed render uses
+    std::function<void(const std::function<void()> &)> stream_turn;  // runs one piece while holding the gpu turn, set when fed streams share the engine
 };
 
 class Pipeline {

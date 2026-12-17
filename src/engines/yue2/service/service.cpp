@@ -322,6 +322,72 @@ bool Service::generate(const Request & request, const std::string & lm_name, con
     return ok;
 }
 
+bool Service::stream_codes(const Request & request, const std::string & lm_name, const Callbacks & cb, std::string * err) {
+    if (!cb.feed) {
+        if (err) *err = "stream_codes needs a token feed";
+        return false;
+    }
+    std::shared_lock<std::shared_mutex> share(work_);
+    int                                 slot = 0;
+    {
+        std::lock_guard<std::mutex> lock(streams_mu_);
+        if (streams_ == 0) {
+            if (!ensure_vae(false, request.vae, err) || !ensure_lm(lm_name, err)) return false;
+            release_scratch();
+        } else {
+            // the models cannot change under a stream that is still playing
+            const ModelInfo * lm  = find("lm", lm_name);
+            const ModelInfo * vae = find("vae", request.vae.empty() ? vae_name_ : request.vae);
+            if (!lm_ || !vae_ || !lm || !vae || lm->name != lm_name_ || vae->name != vae_name_) {
+                if (err) *err = "another song is streaming through a different yue2 model or vae";
+                return false;
+            }
+            uses_++;
+        }
+        while (slot < (int) stream_slots_.size() && stream_slots_[(size_t) slot]) slot++;
+        if (slot == (int) stream_slots_.size()) stream_slots_.push_back(true);
+        else stream_slots_[(size_t) slot] = true;
+        streams_++;
+    }
+    struct Guard {
+        std::function<void()> f;
+        ~Guard() { f(); }
+    } leave{ [this, slot] {
+        std::lock_guard<std::mutex> lock(streams_mu_);
+        stream_slots_[(size_t) slot] = false;
+        if (--streams_ == 0) {
+            if (pipeline_) pipeline_->release();
+            if (vae_) vae_->release();
+        }
+        uses_++;
+    } };
+    Request        r  = request;
+    if (!r.song.has_abc) r.song.cot = proto::Cot::Off;
+    StageOverrides ov = r.overrides();
+    ov.stream_slot    = slot;
+    // first come first served, so two streams alternate a piece each
+    ov.stream_turn = [this](const std::function<void()> & work) {
+        std::unique_lock<std::mutex> lock(turn_mu_);
+        const uint64_t               ticket = turn_next_++;
+        turn_cv_.wait(lock, [&] { return turn_serving_ == ticket; });
+        lock.unlock();
+        Guard done{ [this] {
+            {
+                std::lock_guard<std::mutex> l(turn_mu_);
+                turn_serving_++;
+            }
+            turn_cv_.notify_all();
+        } };
+        work();
+    };
+    PlanResult plan;
+    if (!pipeline_->plan(r.song, ov, cb, plan, err)) return false;
+    SemanticResult     sem;
+    std::vector<float> latents;
+    Audio              audio;
+    return pipeline_->stream(r.song, plan, ov, cb, nullptr, 0, sem, latents, audio, err);
+}
+
 bool Service::generate_batch(const std::vector<Request> & requests, const std::string & lm_name, const std::vector<Callbacks> & cbs,
                              std::vector<RunOutput> & outs, std::string * err, const ClipDoneFn & on_done) {
     if (requests.empty()) {

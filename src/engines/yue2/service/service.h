@@ -12,10 +12,12 @@
 #include "json/json.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -58,6 +60,8 @@ class Service {
     nlohmann::json                 props() const;
 
     bool generate(const Request & request, const std::string & lm_name, const Callbacks & cb, RunOutput & out, std::string * err);
+    // renders codec tokens fed by another engine, several of these share the engine and take turns piece by piece, other work waits for all of them
+    bool stream_codes(const Request & request, const std::string & lm_name, const Callbacks & cb, std::string * err);
     bool generate_batch(const std::vector<Request> & requests, const std::string & lm_name, const std::vector<Callbacks> & cbs, std::vector<RunOutput> & outs,
                         std::string * err, const ClipDoneFn & on_done = {});
     bool transcribe(const Audio & audio, const sheetsage::TranscribeOptions & options, const std::function<void(const sheetsage::Progress &)> & progress,
@@ -72,7 +76,7 @@ class Service {
                     Audio & out, std::string * err);
 
     const ServiceOptions & options() const { return opt_; }
-    std::mutex &           work_mutex() { return work_; }
+    std::shared_mutex &    work_mutex() { return work_; }
     uint64_t               uses() const { return uses_.load(); }  // goes up with every job, the idle unloader watches it
     bool                   any_loaded() const { return lm_ || vae_ || transcriber_ || tokenizer_; }
     const sheetsage::Vocab & transcriber_vocab() const { return sheetsage_->vocab(); }  // valid after a transcribe
@@ -89,8 +93,15 @@ class Service {
 
     ServiceOptions         opt_;
     std::vector<ModelInfo> models_;
-    std::mutex             work_;
+    std::shared_mutex      work_;  // jobs hold it alone, fed streams share it
     std::atomic<uint64_t>  uses_{ 0 };
+    std::mutex             streams_mu_;
+    std::vector<bool>      stream_slots_;
+    int                    streams_ = 0;
+    std::mutex             turn_mu_;
+    std::condition_variable turn_cv_;
+    uint64_t               turn_next_    = 0;
+    uint64_t               turn_serving_ = 0;
 
     std::unique_ptr<MotModel>              lm_;
     std::string                            lm_name_;

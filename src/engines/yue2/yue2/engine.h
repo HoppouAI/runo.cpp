@@ -81,6 +81,10 @@ class MotEngine {
     const EngineOptions & options() const { return opt_; }
     const MotModel &      model() const { return model_; }
     KvCache &             cache(int index) { return *caches_[(size_t) index]; }
+    // cache 2 streams the first song, songs streaming beside it get their own past the lane caches
+    int                   stream_cache(int slot);
+    // frees one cache, the others keep what they hold
+    void                  free_cache(int index);
 
   private:
     bool ensure_slots(int index, int slots, std::string * err);

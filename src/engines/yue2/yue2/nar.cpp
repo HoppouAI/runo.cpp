@@ -267,9 +267,10 @@ void PieceRenderer::set_progress(ProgressFn progress, int expected_frames) {
     steps_total_ = (expected_frames + size_ - 1) / size_ * options_.steps;
 }
 
-bool PieceRenderer::feed(const std::vector<int32_t> & codec, bool final, const CancelFn & cancelled, std::string * err) {
+bool PieceRenderer::feed(const std::vector<int32_t> & codec, bool final, const CancelFn & cancelled, std::string * err, int limit) {
     const int frames = (int) codec.size();
-    while (next_ < frames) {
+    int       done   = 0;
+    while (next_ < frames && (limit <= 0 || done < limit)) {
         const int end = std::min(frames, next_ + size_);
         if (!final && frames < end + look_) {
             break;
@@ -279,8 +280,9 @@ bool PieceRenderer::feed(const std::vector<int32_t> & codec, bool final, const C
         }
         next_    = end;
         settled_ = std::max(settled_, next_ - held_n_);
+        done++;
     }
-    if (final) {
+    if (final && next_ >= frames) {
         settled_ = next_;
     }
     return true;
@@ -288,7 +290,7 @@ bool PieceRenderer::feed(const std::vector<int32_t> & codec, bool final, const C
 
 // each piece hears only its own codec tokens plus a lookahead it throws away, so its tail is not rendered like a song ending
 bool PieceRenderer::render(const std::vector<int32_t> & codec, int begin, int end, const CancelFn & cancelled, std::string * err) {
-    const int cache = 2;
+    const int cache = options_.cache;
     const int lo    = std::max(0, begin - held_n_);
     const int stop  = std::min((int) codec.size(), end + look_);
     const int count = stop - lo;

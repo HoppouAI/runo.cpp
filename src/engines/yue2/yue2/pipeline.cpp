@@ -302,6 +302,7 @@ bool Pipeline::stream(const SongRequest & request, const PlanResult & plan, cons
     nar.overlap = overrides.stream_overlap;
     nar.soft      = overrides.stream_soft;
     nar.lookahead = overrides.stream_lookahead;
+    nar.cache     = engine_.stream_cache(overrides.stream_slot);
     PieceRenderer      pieces(engine_, plan.prefix, nar, request.seed);
     const VaeHparams & vh    = vae_->hparams();
     const int          halo  = vh.halo_frames;
@@ -357,6 +358,15 @@ bool Pipeline::stream(const SongRequest & request, const PlanResult & plan, cons
         sem.codec = *given;
         codec     = *given;
     } else if (cb.feed) {
+        // one piece per gpu turn, so streams sharing the engine take turns piece by piece
+        auto one = [&](bool final) {
+            auto work = [&] {
+                if (broken) return;
+                if (!pieces.feed(codec, final, cb.cancelled, &fail, 1) || !flush(final && pieces.next() >= (int) codec.size(), &fail)) broken = true;
+            };
+            if (overrides.stream_turn) overrides.stream_turn(work);
+            else work();
+        };
         for (bool going = true; going && !broken;) {
             std::vector<int32_t> more;
             going = cb.feed(more);
@@ -367,13 +377,16 @@ bool Pipeline::stream(const SongRequest & request, const PlanResult & plan, cons
                 }
                 codec.push_back(c);
             }
-            if ((int) codec.size() >= pieces.needed()) {
-                push(false);
+            while (!broken && (int) codec.size() >= pieces.needed()) {
+                one(false);
             }
         }
         if (cb.cancelled && cb.cancelled()) {
             if (err) *err = "cancelled";
             return false;
+        }
+        while (!broken && pieces.next() < (int) codec.size()) {
+            one(true);
         }
         sem.codec = codec;
     } else {
@@ -404,15 +417,20 @@ bool Pipeline::stream(const SongRequest & request, const PlanResult & plan, cons
     if (cb.on_progress) {
         cb.on_progress(Stage::Synthesize, 0, 1);
     }
-    push(true);
+    if (!cb.feed) push(true);
     if (broken) {
         if (err) *err = fail;
         return false;
     }
     latents = pieces.latents();
     latents.erase(latents.begin(), latents.begin() + (std::ptrdiff_t) std::min(latents.size(), (size_t) skip * dim));
-    engine_.release();
-    vae_->release();
+    // a shared engine only gives back this stream's cache, the service frees the rest when the last stream ends
+    if (overrides.stream_turn) {
+        engine_.free_cache(nar.cache);
+    } else {
+        engine_.release();
+        vae_->release();
+    }
     LOG_INFO("stream: %d pieces, %.1fs of audio in %.1fs", index, audio.seconds(), now_seconds() - start);
     return true;
 }
