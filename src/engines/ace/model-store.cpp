@@ -323,7 +323,7 @@ ModelStore * store_create(EvictPolicy policy, size_t budget_bytes) {
     s->reserve[MODEL_TEXT_ENC]    = 512 * MB;
     s->reserve[MODEL_COND_ENC]    = 512 * MB;
     s->reserve[MODEL_DIT]         = 3584 * MB;
-    s->reserve[MODEL_VAE_ENC]     = 4096 * MB;
+    s->reserve[MODEL_VAE_ENC]     = 6144 * MB;
     s->reserve[MODEL_VAE_DEC]     = 2560 * MB;
     s->reserve[MODEL_FSQ_TOK]     = 256 * MB;
     s->reserve[MODEL_FSQ_DETOK]   = 256 * MB;

@@ -2464,7 +2464,8 @@ int start(int argc, char ** argv, runo::Routes & svr) {
         // decode and encode tiles scale with the chunk size, about 5 MB of working memory per latent frame
         size_t tile = (size_t) (g_synth_params.vae_chunk > 0 ? g_synth_params.vae_chunk : 1024) * 5 * 1024 * 1024;
         store_set_reserve(g_store, MODEL_VAE_DEC, tile);
-        store_set_reserve(g_store, MODEL_VAE_ENC, tile * 3 / 4);
+        // encode measured about 6 GB over the loaded models at 1024 frame tiles on the 3080, the old 3/4 guess let it spill
+        store_set_reserve(g_store, MODEL_VAE_ENC, tile * 5 / 4);
     }
 
     // all endpoints are always registered. handlers return 501 when the
