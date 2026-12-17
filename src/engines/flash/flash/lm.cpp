@@ -971,6 +971,14 @@ bool Lm::loaded() const {
     return d->context != nullptr;
 }
 
+llama_model * Lm::model() const {
+    return d->context ? d->model : nullptr;
+}
+
+const std::string & Lm::model_path() const {
+    return d->opts.model;
+}
+
 bool Lm::ensure(std::string * err) {
     std::lock_guard<std::mutex> lock(d->load_mu);
     if (d->context) return true;

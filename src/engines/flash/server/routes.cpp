@@ -241,6 +241,19 @@ void make_room(State & st, bool for_lm, size_t need) {
                 (double) need / 1048576.0, for_lm ? "language model" : "dit and decoder");
 }
 
+// /tokenize holds the job lock, so our dit can go, and the lm too unless the tokenizer borrows it
+void make_room_audiotok(State & st, size_t need, bool keep_lm) {
+    const size_t want = need + ((size_t) 512 << 20);
+    if (runo::memory_make_room("flash", want, st.mem.device)) return;
+    if (st.mem.mode != "keep") {
+        if (st.audio.can_unload()) st.audio.unload();
+        if (!keep_lm && runo::memory_free(st.mem.device) < want && st.lm.on_gpu()) st.lm.unload();
+    }
+    if (!runo::memory_make_room("flash", want, st.mem.device, 900))
+        fprintf(stderr, "[flash] only %.0f MB free for %.0f MB of audio tokenizer, it may spill into system memory\n", (double) runo::memory_free(st.mem.device) / 1048576.0,
+                (double) want / 1048576.0);
+}
+
 // for other engines: drops whatever is loaded unless a job is using it
 size_t release_idle(State & st) {
     std::unique_lock<std::shared_mutex> lock(st.mem.job, std::try_to_lock);
@@ -799,6 +812,9 @@ void register_routes(runo::Routes & svr, State & st) {
         if (meta.is_discarded() || !meta.is_object()) return json_error(res, 400, "the header is not json");
         std::vector<float> latent((rest - head) / sizeof(float));
         memcpy(latent.data(), req.body.data() + 4 + head, rest - head);
+        // never beside a render, it may borrow the lm or unload the dit to fit
+        std::unique_lock<std::shared_mutex> all(st.mem.job);
+        st.mem.last_used = now_seconds();
         std::vector<float>       slot;
         const std::vector<float> rows = st.audio.project(latent, &slot);
         std::string              err;
@@ -961,7 +977,10 @@ int start(int argc, char ** argv, runo::Routes & svr) {
         }
     }
     st.mem.last_used = now_seconds();
-    runo::memory_register("flash", [&st] { return release_idle(st); });
+    runo::memory_register("flash", [&st] { return release_idle(st); }, [&st] {
+        std::unique_lock<std::shared_mutex> lock(st.mem.job, std::try_to_lock);
+        return !lock.owns_lock();
+    });
     if (st.mem.idle > 0) {
         st.mem.idler = std::thread([&st] {
             while (!st.mem.quit) {
@@ -974,20 +993,30 @@ int start(int argc, char ** argv, runo::Routes & svr) {
     if (std::filesystem::exists(dir / "translator.gguf") && !st.audio.load_translator((dir / "translator.gguf").string())) {
         fprintf(stderr, "flash-server: translator.gguf could not be loaded, continuing without it\n");
     }
-    if (std::filesystem::exists(dir / "encoder.gguf") && !st.audio.load_encoder((dir / "encoder.gguf").string())) {
+    const bool ms2 = std::filesystem::exists(dir / "encoder-ms2.gguf") && st.audio.load_ms2((dir / "encoder-ms2.gguf").string());
+    if (!ms2 && std::filesystem::exists(dir / "encoder-ms2.gguf")) fprintf(stderr, "flash-server: encoder-ms2.gguf could not be loaded, trying encoder.gguf\n");
+    // ms2 is the primary encoder, the older v2 only loads when ms2 is missing
+    if (!ms2 && std::filesystem::exists(dir / "encoder.gguf") && !st.audio.load_encoder((dir / "encoder.gguf").string())) {
         fprintf(stderr, "flash-server: encoder.gguf could not be loaded, continuing without it\n");
-    }
-    if (std::filesystem::exists(dir / "encoder-ms2.gguf") && !st.audio.load_ms2((dir / "encoder-ms2.gguf").string())) {
-        fprintf(stderr, "flash-server: encoder-ms2.gguf could not be loaded, continuing without it\n");
     }
     if (std::filesystem::exists(dir / "hissyfilter.gguf") && !st.audio.load_hissy((dir / "hissyfilter.gguf").string())) {
         fprintf(stderr, "flash-server: hissyfilter.gguf could not be loaded, continuing without it\n");
     }
-    // the audio tokenizer lm loads on its first /tokenize, only the small projector loads now
-    if (std::filesystem::exists(dir / "lm-audiotok.gguf") && std::filesystem::exists(dir / "audiotok-proj.gguf")) {
+    // a 4 bit main lm reads the tokenizer lora badly (65 to 82% of tokens vs 94% at 8 bit), so it takes a merged copy when one is there
+    const bool small = st.models.precision.find("Q4") != std::string::npos;
+    const auto file_8 = dir / "lm-audiotok-Q8_0.gguf", file_16 = dir / "lm-audiotok.gguf";
+    const std::string tok_file = std::filesystem::exists(file_8) && (small || !std::filesystem::exists(file_16)) ? file_8.string()
+                               : std::filesystem::exists(file_16)                                                 ? file_16.string()
+                                                                                                                  : "";
+    const bool tok_lora = std::filesystem::exists(dir / "audiotok-lora.safetensors") && (!small || tok_file.empty()) && !flag(argc, argv, "--audiotok-file");
+    if ((tok_lora || !tok_file.empty()) && std::filesystem::exists(dir / "audiotok-proj.gguf")) {
         const int layers = std::atoi(arg(argc, argv, "--audiotok-gpu-layers", "999").c_str());
-        if (st.audio.load_projector((dir / "audiotok-proj.gguf").string())) st.audiotok.configure((dir / "lm-audiotok.gguf").string(), layers, lo.threads, flag(argc, argv, "--audiotok-keep"), lo.device);
-        else fprintf(stderr, "flash-server: audiotok-proj.gguf could not be loaded, continuing without the audio tokenizer\n");
+        if (st.audio.load_projector((dir / "audiotok-proj.gguf").string())) {
+            st.audiotok.configure(tok_file, layers, lo.threads, flag(argc, argv, "--audiotok-keep"), lo.device);
+            if (tok_lora) st.audiotok.share(&st.lm, (dir / "audiotok-lora.safetensors").string(), st.models.loops);
+            st.audiotok.before_load = [&st](size_t need, bool keep_lm) { make_room_audiotok(st, need, keep_lm); };
+            fprintf(stderr, "flash-server: audio tokenizer from the %s\n", st.audiotok.mode() == "lora" ? "lora on the main language model" : tok_file.c_str());
+        } else fprintf(stderr, "flash-server: audiotok-proj.gguf could not be loaded, continuing without the audio tokenizer\n");
     }
     try {
         st.engine = std::make_unique<Engine>(st.lm, st.audio);

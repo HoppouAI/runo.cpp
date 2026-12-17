@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+struct llama_model;
+
 namespace flash {
 
 struct LmOptions {
@@ -64,6 +66,8 @@ class Lm {
     void             unload();                   // drops the weights, tokenizing still works
     size_t           weight_bytes() const;       // rough vram the weights, kv and buffers take
     bool             on_gpu() const;
+    llama_model *    model() const;  // the loaded weights for a second context like the audio tokenizer, null when unloaded
+    const std::string & model_path() const;
     std::function<void(size_t bytes)> before_load;  // runs before the weights load, the owner makes room
     std::vector<int> tokenize(const std::string & text) const;
     std::string      detokenize(const std::vector<int> & ids) const;

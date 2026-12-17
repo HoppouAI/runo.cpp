@@ -1,5 +1,7 @@
 #include "flash/audiotok.h"
 
+#include "flash/lm.h"
+#include "flash/lora.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -18,6 +20,8 @@ constexpr int WINDOW       = 5000;
 constexpr int STRIDE       = 4000;
 constexpr int CONTEXT      = 16384;
 constexpr int MAX_TEXT     = 2500;
+// kv for the window plus the decode buffers, about what the 3080 showed
+constexpr size_t CONTEXT_BYTES = (size_t) 1152 << 20;
 
 const char * SYSTEM = "# Instruction\nGenerate audio semantic tokens based on the given conditions:";
 
@@ -33,22 +37,33 @@ void set_depth(const char * value) {
 }  // namespace
 
 struct AudioTok::Impl {
-    std::string           path, device;
-    int                   gpu_layers = 999, threads = -1, n_batch = 512;
-    llama_model *         model   = nullptr;
+    std::string           path, device, lora;
+    int                   gpu_layers = 999, threads = -1, n_batch = 512, host_depth = 0;
+    Lm *                  host    = nullptr;
+    llama_model *         model   = nullptr;  // only ours in file mode, the host's otherwise
     llama_context *       context = nullptr;
+    llama_adapter_lora *  adapter = nullptr;
     const llama_vocab *   vocab   = nullptr;
     int                   first = -1, n_embd = 0;
-    bool                  keep = false;
+    bool                  keep = false, borrowed = false;
 
     ~Impl() { unload(); }
 
+    bool use_host() const {
+        std::error_code ec;
+        return host && host_depth == 2 && !lora.empty() && std::filesystem::exists(lora, ec);
+    }
+
     void unload() {
         if (context) llama_free(context);
-        if (model) llama_model_free(model);
-        context = nullptr;
-        model   = nullptr;
-        vocab   = nullptr;
+        // the host frees our adapter with its model when it unloads first
+        if (adapter && borrowed && host && host->model() == model) llama_adapter_lora_free(adapter);
+        if (model && !borrowed) llama_model_free(model);
+        context  = nullptr;
+        adapter  = nullptr;
+        model    = nullptr;
+        vocab    = nullptr;
+        borrowed = false;
     }
 
     std::vector<llama_token> tokenize(const std::string & text) const {
@@ -62,8 +77,11 @@ struct AudioTok::Impl {
         return ids;
     }
 
-    bool load(std::string * err) {
+    bool load(const std::function<void(size_t, bool)> & room, std::string * err) {
         if (context) return true;
+        if (use_host()) return load_host(room, err);
+        std::error_code ec;
+        if (room) room((size_t) std::filesystem::file_size(path, ec) + CONTEXT_BYTES, false);
         // trained with two visits of the core, whatever the main lm runs at
         const char * before = std::getenv("ACEMUSIC_LOOP_DEPTH");
         const std::string saved = before ? before : "";
@@ -81,6 +99,35 @@ struct AudioTok::Impl {
             if (err) *err = "cannot load " + path;
             return false;
         }
+        return open_context(err);
+    }
+
+    // the host lm keeps its own context and lora, ours only sees the tokenizer lora
+    bool load_host(const std::function<void(size_t, bool)> & room, std::string * err) {
+        if (!host->ensure(err)) return false;
+        std::error_code ec;
+        if (room) room(CONTEXT_BYTES + (size_t) std::filesystem::file_size(lora, ec), true);
+        model    = host->model();
+        borrowed = true;
+        if (!model) {
+            if (err) *err = "the language model is not loaded";
+            return false;
+        }
+        adapter = load_lora(model, lora, err);
+        if (!adapter || !open_context(err)) {
+            unload();
+            return false;
+        }
+        float scale = 1.0f;
+        if (llama_set_adapters_lora(context, &adapter, 1, &scale) != 0) {
+            if (err) *err = "the language model would not take the tokenizer lora";
+            unload();
+            return false;
+        }
+        return true;
+    }
+
+    bool open_context(std::string * err) {
         vocab  = llama_model_get_vocab(model);
         n_embd = llama_model_n_embd_inp(model);
         const auto zero = tokenize("<|00000|>"), last = tokenize("<|32767|>");
@@ -174,29 +221,47 @@ void AudioTok::configure(const std::string & lm, int gpu_layers, int threads, bo
     d->keep       = keep;
 }
 
+void AudioTok::share(Lm * lm, const std::string & lora, int depth) {
+    d->host       = lm;
+    d->lora       = lora;
+    d->host_depth = depth;
+}
+
+std::string AudioTok::mode() const {
+    std::error_code ec;
+    if (d->use_host()) return "lora";
+    return !d->path.empty() && std::filesystem::exists(d->path, ec) ? "file" : "";
+}
+
 bool AudioTok::available() const {
-    return !d->path.empty() && std::filesystem::exists(d->path);
+    return !mode().empty();
 }
 
 std::string AudioTok::version() const {
     std::error_code ec;
-    if (!available()) return "";
-    const auto size = std::filesystem::file_size(d->path, ec);
-    const auto when = std::filesystem::last_write_time(d->path, ec).time_since_epoch().count();
-    return std::to_string(size) + "-" + std::to_string(when);
+    const std::string m = mode();
+    if (m.empty()) return "";
+    const std::string & file = m == "lora" ? d->lora : d->path;
+    const auto          size = std::filesystem::file_size(file, ec);
+    const auto          when = std::filesystem::last_write_time(file, ec).time_since_epoch().count();
+    // the lora reads differently on another base, so the main lm is part of the key
+    const std::string base = m == "lora" ? "-" + std::filesystem::path(d->host->model_path()).stem().string() : "";
+    return std::to_string(size) + "-" + std::to_string(when) + base;
 }
 
 int AudioTok::width() {
     std::lock_guard<std::mutex> lock(busy);
     std::string                 err;
-    return d->load(&err) ? d->n_embd : 0;
+    const int                   n = d->load(before_load, &err) ? d->n_embd : 0;
+    if (d->borrowed) d->unload();
+    return n;
 }
 
 std::vector<int> AudioTok::run(const std::vector<float> & rows, const std::vector<float> & slot, const std::string & caption, const std::string & lyrics, std::string * err) {
     std::lock_guard<std::mutex> lock(busy);
-    // gives the card back to the render that comes right after
-    std::vector<int> codes = d->load(err) ? run_loaded(rows, slot, caption, lyrics, err) : std::vector<int>{};
-    if (!d->keep) d->unload();
+    // gives the card back to the render that comes right after, a borrowed context never outlives the call
+    std::vector<int> codes = d->load(before_load, err) ? run_loaded(rows, slot, caption, lyrics, err) : std::vector<int>{};
+    if (!d->keep || d->borrowed) d->unload();
     return codes;
 }
 
@@ -242,7 +307,7 @@ std::vector<int> AudioTok::run_loaded(const std::vector<float> & rows, const std
         }
     }
     llama_memory_clear(llama_get_memory(d->context), true);
-    fprintf(stderr, "[audiotok] %d frames in %zu windows, %zu prompt tokens, %.1f s\n", frames, starts.size(), ids_a.size() + ids_b.size(),
+    fprintf(stderr, "[audiotok] %s, %d frames in %zu windows, %zu prompt tokens, %.1f s\n", d->borrowed ? "lora on the main lm" : "merged file", frames, starts.size(), ids_a.size() + ids_b.size(),
             std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
     return codes;
 }
