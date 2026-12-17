@@ -136,7 +136,10 @@ int start(int argc, char ** argv, runo::Routes & svr) {
         return 1;
     }
     if (args.has("--preload") || args.has("--prewarm")) st.service.preload("");
-    runo::memory_register("yue2", [] { return release_idle(); });
+    runo::memory_register("yue2", [] { return release_idle(); }, [] {
+        std::unique_lock<std::shared_mutex> lock(g_state->service.work_mutex(), std::try_to_lock);
+        return !lock.owns_lock();
+    });
     runo::jobs_register("yue2", [](const std::string & id) {
         auto job = g_state ? g_state->jobs.find(id) : nullptr;
         return job ? job->status_json() : std::string();

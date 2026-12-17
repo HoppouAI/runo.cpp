@@ -143,6 +143,9 @@ size_t store_vram_bytes(const ModelStore * s);
 int    store_gpu_module_count(const ModelStore * s);
 // unloads every gpu module nobody has held for idle_seconds, returns how many went
 int    store_unload_idle(ModelStore * s, double idle_seconds);
+// same for the other engines, skips instead of blocking when the store is busy
+int    store_release_idle(ModelStore * s);
+bool   store_busy(ModelStore * s);
 // drops every gpu module even if a failed job still counts as holding it
 void   store_unload_all(ModelStore * s);
 

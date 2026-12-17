@@ -2552,7 +2552,7 @@ int start(int argc, char ** argv, runo::Routes & svr) {
     fprintf(stderr, "[Server] Models: %zu LM, %zu Text-Enc, %zu DiT, %zu VAE, %zu Adapter\n", reg.lm.size(),
             reg.text_enc.size(), reg.dit.size(), reg.vae.size(), reg.adapters.size());
     // other engines in runo-server can ask for the modules no job is holding
-    runo::memory_register("ace", [] { return g_store ? (size_t) store_unload_idle(g_store, 0.001) : (size_t) 0; });
+    runo::memory_register("ace", [] { return (size_t) store_release_idle(g_store); }, [] { return store_busy(g_store); });
     runo::jobs_register("ace", [](const std::string & id) {
         auto job = job_find(id);
         return job ? job_status_json(*job) : std::string();

@@ -180,15 +180,19 @@ static size_t gpu_free(ModelStore * s) {
 }
 
 // caller holds s->mtx, the other engines in runo-server drop their idle models when k would not fit beside them
-static void room_from_others(ModelStore * s, const ModelKey & k) {
-    std::error_code ec;
-    size_t          need = (size_t) std::filesystem::file_size(k.path, ec);
-    if (ec) return;
-    auto kb = s->known_bytes.find(k);
-    if (kb != s->known_bytes.end()) need = kb->second;
-    else if (k.kind == MODEL_COND_ENC || k.kind == MODEL_FSQ_TOK || k.kind == MODEL_FSQ_DETOK) need = (std::min)(need, (size_t) 1024 * 1024 * 1024);
+static void room_from_others(ModelStore * s, const ModelKey & k, bool resident = false) {
+    size_t need = 0;
+    if (!resident) {
+        std::error_code ec;
+        need = (size_t) std::filesystem::file_size(k.path, ec);
+        if (ec) return;
+        auto kb = s->known_bytes.find(k);
+        if (kb != s->known_bytes.end()) need = kb->second;
+        else if (k.kind == MODEL_COND_ENC || k.kind == MODEL_FSQ_TOK || k.kind == MODEL_FSQ_DETOK) need = (std::min)(need, (size_t) 1024 * 1024 * 1024);
+    }
     const char * dev = getenv("GGML_BACKEND");
-    runo::memory_make_room("ace", need + s->reserve[k.kind] + ((size_t) 512 << 20), dev ? dev : "");
+    // a loaded model still needs its working set, and a busy engine gets to finish instead of both spilling
+    runo::memory_make_room("ace", need + s->reserve[k.kind] + ((size_t) 512 << 20), dev ? dev : "", 900);
 }
 
 // caller holds s->mtx, evicts idle lru modules until k fits the budget and the gpu has its weights plus working mem free
@@ -319,7 +323,7 @@ ModelStore * store_create(EvictPolicy policy, size_t budget_bytes) {
     s->reserve[MODEL_TEXT_ENC]    = 512 * MB;
     s->reserve[MODEL_COND_ENC]    = 512 * MB;
     s->reserve[MODEL_DIT]         = 3584 * MB;
-    s->reserve[MODEL_VAE_ENC]     = 2048 * MB;
+    s->reserve[MODEL_VAE_ENC]     = 4096 * MB;
     s->reserve[MODEL_VAE_DEC]     = 2560 * MB;
     s->reserve[MODEL_FSQ_TOK]     = 256 * MB;
     s->reserve[MODEL_FSQ_DETOK]   = 256 * MB;
@@ -465,6 +469,7 @@ Qwen3LM * store_require_lm(ModelStore * s, const ModelKey & k) {
         if (s->policy == EVICT_BUDGET) {
             make_room(s, k, true);
         }
+        room_from_others(s, k, true);
         return hit;
     }
     if (s->policy == EVICT_STRICT) {
@@ -490,6 +495,7 @@ Qwen3GGML * store_require_text_enc(ModelStore * s, const ModelKey & k) {
         if (s->policy == EVICT_BUDGET) {
             make_room(s, k, true);
         }
+        room_from_others(s, k, true);
         return hit;
     }
     if (s->policy == EVICT_STRICT) {
@@ -515,6 +521,7 @@ CondGGML * store_require_cond_enc(ModelStore * s, const ModelKey & k) {
         if (s->policy == EVICT_BUDGET) {
             make_room(s, k, true);
         }
+        room_from_others(s, k, true);
         return hit;
     }
     if (s->policy == EVICT_STRICT) {
@@ -540,6 +547,7 @@ DiTGGML * store_require_dit(ModelStore * s, const ModelKey & k) {
         if (s->policy == EVICT_BUDGET) {
             make_room(s, k, true);
         }
+        room_from_others(s, k, true);
         return hit;
     }
     if (s->policy == EVICT_STRICT) {
@@ -566,6 +574,7 @@ VAEEncoder * store_require_vae_enc(ModelStore * s, const ModelKey & k) {
         if (s->policy == EVICT_BUDGET) {
             make_room(s, k, true);
         }
+        room_from_others(s, k, true);
         return hit;
     }
     if (s->policy == EVICT_STRICT) {
@@ -588,6 +597,7 @@ VAEGGML * store_require_vae_dec(ModelStore * s, const ModelKey & k) {
         if (s->policy == EVICT_BUDGET) {
             make_room(s, k, true);
         }
+        room_from_others(s, k, true);
         return hit;
     }
     if (s->policy == EVICT_STRICT) {
@@ -610,6 +620,7 @@ TokGGML * store_require_fsq_tok(ModelStore * s, const ModelKey & k) {
         if (s->policy == EVICT_BUDGET) {
             make_room(s, k, true);
         }
+        room_from_others(s, k, true);
         return hit;
     }
     if (s->policy == EVICT_STRICT) {
@@ -635,6 +646,7 @@ DetokGGML * store_require_fsq_detok(ModelStore * s, const ModelKey & k) {
         if (s->policy == EVICT_BUDGET) {
             make_room(s, k, true);
         }
+        room_from_others(s, k, true);
         return hit;
     }
     if (s->policy == EVICT_STRICT) {
@@ -660,6 +672,7 @@ BSRModel * store_require_sep(ModelStore * s, const ModelKey & k) {
         if (s->policy == EVICT_BUDGET) {
             make_room(s, k, true);
         }
+        room_from_others(s, k, true);
         return hit;
     }
     if (s->policy == EVICT_STRICT) {
@@ -865,14 +878,44 @@ size_t store_vram_bytes(const ModelStore * s) {
     return total;
 }
 
+static int unload_idle_locked(ModelStore * s, double idle_seconds);
+
 int store_unload_idle(ModelStore * s, double idle_seconds) {
     if (!s || idle_seconds <= 0) {
         return 0;
     }
     std::lock_guard<std::mutex> lock(s->mtx);
-    auto                        now   = std::chrono::steady_clock::now();
-    int                         n     = 0;
-    size_t                      freed = 0;
+    return unload_idle_locked(s, idle_seconds);
+}
+
+int store_release_idle(ModelStore * s) {
+    if (!s) {
+        return 0;
+    }
+    std::unique_lock<std::mutex> lock(s->mtx, std::try_to_lock);
+    return lock.owns_lock() ? unload_idle_locked(s, 0.001) : 0;
+}
+
+bool store_busy(ModelStore * s) {
+    if (!s) {
+        return false;
+    }
+    std::unique_lock<std::mutex> lock(s->mtx, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return true;
+    }
+    for (auto & kv : s->gpu) {
+        if (kv.second.refcount > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int unload_idle_locked(ModelStore * s, double idle_seconds) {
+    auto   now   = std::chrono::steady_clock::now();
+    int    n     = 0;
+    size_t freed = 0;
     for (auto it = s->gpu.begin(); it != s->gpu.end();) {
         GpuEntry & e = it->second;
         if (e.refcount > 0 || std::chrono::duration<double>(now - e.idle_since).count() < idle_seconds) {
