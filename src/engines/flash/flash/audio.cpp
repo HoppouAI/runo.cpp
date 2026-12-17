@@ -142,8 +142,8 @@ size_t Audio::weight_bytes() const {
     std::error_code ec;
     size_t          bytes = (size_t) std::filesystem::file_size(d->dit_path, ec);
     bytes += (size_t) std::filesystem::file_size(d->decoder_path, ec);
-    // window activations and the decoder's working set
-    return bytes + ((size_t) 1200 << 20);
+    // window activations and the decoder's working set, measured about 1.4 GB after a full song
+    return bytes + ((size_t) 1550 << 20);
 }
 
 bool Audio::load_translator(const std::string & path) {

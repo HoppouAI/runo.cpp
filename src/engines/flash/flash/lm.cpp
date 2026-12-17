@@ -1223,10 +1223,11 @@ void Lm::give_slot(int slot) {
 
 size_t Lm::weight_bytes() const {
     std::error_code ec;
-    size_t          bytes = (size_t) std::filesystem::file_size(d->opts.model, ec);
-    if (!d->opts.drafter.empty()) bytes += (size_t) std::filesystem::file_size(d->opts.drafter, ec);
-    // kv for every lane plus the compute buffers, measured about 2.5 GB at the full context, more songs add recurrent states and a wider batch
-    return bytes + (size_t) d->opts.context * 4 * 24 * 1024 + ((size_t) 1300 << 20) + (d->slots.size() - 1) * ((size_t) 300 << 20);
+    const size_t    ctx   = (size_t) d->opts.context;
+    // fitted to what a 3080 really held mid song at 4k and 24k context, the drafter brings its own kv and buffers
+    size_t bytes = (size_t) std::filesystem::file_size(d->opts.model, ec) + ((size_t) 1100 << 20) + ctx * 84 * 1024 + (d->slots.size() - 1) * ((size_t) 220 << 20);
+    if (!d->opts.drafter.empty()) bytes += (size_t) std::filesystem::file_size(d->opts.drafter, ec) + ((size_t) 150 << 20) + ctx * 42 * 1024;
+    return bytes;
 }
 
 bool Lm::on_gpu() const {

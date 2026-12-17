@@ -123,7 +123,7 @@ struct Residency {
     std::shared_mutex      songs;  // songs that fit beside each other share it, one that has to swap models takes it alone
     int                    parallel = 2;
     std::atomic<long long> last_used{ 0 };
-    std::atomic<bool>      overlap{ true };
+    std::atomic<int>       beside{ 0 };  // songs running with both models in, nothing gets unloaded under them
     std::atomic<bool>      quit{ false };
     std::thread            idler;
 };
@@ -145,18 +145,22 @@ long long now_seconds() {
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-size_t gpu_bytes(const State & st, bool lm, bool audio) {
-    size_t need = 0;
-    if (lm && !st.lm.loaded() && st.lm.on_gpu()) need += st.lm.weight_bytes();
-    if (audio && !st.audio.loaded()) need += st.audio.weight_bytes();
-    return need;
+// whole footprints, never what a model holds right after loading, the lm keeps growing once it samples
+bool pair_fits(State & st, bool audio = true) {
+    const size_t lm_b = st.lm.on_gpu() ? st.lm.weight_bytes() : 0, audio_b = audio ? st.audio.weight_bytes() : 0;
+    const size_t need = (st.lm.loaded() ? 0 : lm_b) + (st.audio.loaded() ? 0 : audio_b);
+    const bool   fits = runo::memory_make_room("flash", need, st.mem.device);
+    if (!fits)
+        fprintf(stderr, "[flash] the language model and dit need about %.0f MB together, %.0f MB free beside what is loaded, they take turns\n", (double) (lm_b + audio_b) / 1048576.0,
+                (double) (runo::memory_free(st.mem.device) + (lm_b + audio_b - need)) / 1048576.0);
+    return fits;
 }
 
 // called right before the lm or the dit loads
 void make_room(State & st, bool for_lm, size_t need) {
     fprintf(stderr, "[flash] loading the %s needs about %.0f MB, %.0f MB free on %s\n", for_lm ? "language model" : "dit and decoder", (double) need / 1048576.0,
             (double) runo::memory_free(st.mem.device) / 1048576.0, st.mem.device.empty() ? "the first gpu" : st.mem.device.c_str());
-    if (st.mem.mode != "keep" && (st.mem.mode == "low" || (!st.mem.overlap && runo::memory_free(st.mem.device) < need))) {
+    if (st.mem.mode != "keep" && (st.mem.mode == "low" || (st.mem.beside == 0 && runo::memory_free(st.mem.device) < need))) {
         if (for_lm) st.audio.unload();
         else if (st.lm.on_gpu()) st.lm.unload();
     }
@@ -184,7 +188,6 @@ std::function<void(Job &)> guarded(State & st, std::function<void(Job &)> fn, bo
         st.mem.last_used = now_seconds();
         fn(jb);
         st.mem.last_used = now_seconds();
-        st.mem.overlap   = true;
     };
 }
 
@@ -371,15 +374,24 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora) {
         auto started = std::chrono::steady_clock::now();
         std::string err;
         // the dit renders beside the lm only when both fit, otherwise the lm finishes and steps aside first
-        const bool both = st.mem.mode == "keep" || (st.mem.mode == "fit" && runo::memory_make_room("flash", gpu_bytes(st, true, req.render), st.mem.device));
+        const bool both = st.mem.mode == "keep" || (st.mem.mode == "fit" && pair_fits(st, req.render));
         // songs that swap models cannot run beside another one, they wait for it and go alone
         std::shared_lock<std::shared_mutex> beside(st.mem.songs, std::defer_lock);
         std::unique_lock<std::shared_mutex> alone(st.mem.songs, std::defer_lock);
         if (both) beside.lock();
         else alone.lock();
-        req.overlap     = both;
-        st.mem.overlap  = both;
+        req.overlap = both;
+        struct Beside {
+            std::atomic<int> & n;
+            bool               on;
+            ~Beside() {
+                if (on) n--;
+            }
+        } counted{ st.mem.beside, both };
+        if (both) st.mem.beside++;
         if (!both) fprintf(stderr, "[flash] %s mode, the dit loads after the language model is done\n", st.mem.mode.c_str());
+        // the lm goes first, a dit left from an older setup would push it into system memory
+        if (!both && st.lm.loaded() && st.lm.on_gpu() && st.audio.loaded() && st.audio.can_unload()) st.audio.unload();
         {
             std::lock_guard<std::mutex> lock(st.lora_mu);
             if (!st.lm.use_lora(lora.path, lora.scale, &err)) throw std::runtime_error(err);
@@ -794,7 +806,7 @@ int start(int argc, char ** argv, runo::Routes & svr) {
             return 1;
         }
         // low mode only warms the lm, the first song needs it first
-        if (st.mem.mode != "low" && (st.mem.mode == "keep" || runo::memory_free(st.mem.device) >= st.audio.weight_bytes() || !arg(argc, argv, "--decoder-device").empty())) {
+        if (st.mem.mode != "low" && (st.mem.mode == "keep" || !arg(argc, argv, "--decoder-device").empty() || pair_fits(st))) {
             if (!st.audio.ensure(&err)) {
                 fprintf(stderr, "flash-server: %s\n", err.c_str());
                 return 1;
