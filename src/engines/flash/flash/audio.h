@@ -48,7 +48,9 @@ class Audio {
     // yue2 vae latent [frames, 64] in, flash latent [frames, 128] out
     std::vector<float> translate(const std::vector<float> & yue);
     bool               load_encoder(const std::string & path);
+    bool               load_ms2(const std::string & path);  // preferred over the v2 encoder when both are in
     bool               has_encoder() const;
+    std::string        encoder_name() const;
     // interleaved stereo 48 khz pcm in, flash latent [frames, 128] out
     std::vector<float> encode(std::vector<float> pcm);
     bool               load_projector(const std::string & path);

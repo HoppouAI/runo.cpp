@@ -64,7 +64,18 @@ struct AudioDecoder {
     std::vector<float>    spectrum;
 
     double seconds_graph, seconds_istft;  // time spent since load
+
+    // the low corner render the ms2 encoder compares against, its own scheduler so the main graph stays allocated
+    ggml_backend_sched_t  low_sched;
+    struct ggml_context * low_ctx;
+    std::vector<uint8_t>  low_memory;
+    struct ggml_cgraph *  low_graph;
+    struct ggml_tensor *  low_input, *low_left, *low_right;
+    int                   low_frames;
 };
+
+// input bins each stream block keeps for the low render, its first 32 output bins match the full decoder
+static const int AUDIO_DECODER_NARROW[7] = { 8, 12, 12, 12, 12, 16, 24 };
 
 static void audio_decoder_load(AudioDecoder * m, const char * path) {
     GGUFModel gf = {};
@@ -120,6 +131,10 @@ static void audio_decoder_load(AudioDecoder * m, const char * path) {
     m->graph_ctx     = NULL;
     m->graph_frames  = 0;
     m->seconds_graph = m->seconds_istft = 0.0;
+    m->low_sched     = NULL;
+    m->low_ctx       = NULL;
+    m->low_graph     = NULL;
+    m->low_frames    = 0;
 }
 
 // snake(x) = x + inverse_beta * sin(x * alpha)^2, the factors along the first axis.
@@ -310,7 +325,96 @@ static std::vector<float> audio_decoder_decode(AudioDecoder * m,
     return pcm;
 }
 
+// the stream blocks on their lowest input bins only, snake factors cut to match
+static void audio_decoder_low_build(AudioDecoder * m, int frames) {
+    if (!m->low_sched) {
+        m->low_sched = backend_sched_new(m->backends, 4096);
+    }
+    if (m->low_ctx) {
+        ggml_backend_sched_reset(m->low_sched);
+        ggml_free(m->low_ctx);
+    }
+    m->low_memory.resize(ggml_tensor_overhead() * 1024 + ggml_graph_overhead_custom(4096, false));
+    struct ggml_init_params params = { m->low_memory.size(), m->low_memory.data(), true };
+    struct ggml_context *   ctx    = ggml_init(params);
+
+    m->low_input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m->latent_channels, frames);
+    ggml_set_input(m->low_input);
+    struct ggml_tensor * shortcut = ggml_add(ctx, ggml_mul_mat(ctx, m->shortcut_w, m->low_input), m->shortcut_b);
+    struct ggml_tensor * z        = audio_decoder_snake(ctx, m->low_input, m->act_alpha, m->act_inverse_beta);
+    z                             = ggml_add(ctx, ggml_mul_mat(ctx, m->conv1_w, z), m->conv1_b);
+    z                             = audio_decoder_snake(ctx, z, m->act2_alpha, m->act2_inverse_beta);
+    z                             = ggml_add(ctx, ggml_mul_mat(ctx, m->conv2_w, z), m->conv2_b);
+    z                             = ggml_add(ctx, z, shortcut);
+    z                             = ggml_reshape_3d(ctx, z, 8, z->ne[0] / 8, frames);
+    z                             = ggml_cont(ctx, ggml_permute(ctx, z, 0, 2, 1, 3));
+    z                             = audio_decoder_block(ctx, m->block[0], z);
+
+    const int64_t        half      = z->ne[2] / 2;
+    struct ggml_tensor * stream[2] = {
+        ggml_view_3d(ctx, z, z->ne[0], z->ne[1], half, z->nb[1], z->nb[2], 0),
+        ggml_view_3d(ctx, z, z->ne[0], z->ne[1], half, z->nb[1], z->nb[2], (size_t) half * z->nb[2]),
+    };
+    for (int side = 0; side < 2; side++) {
+        struct ggml_tensor * y = stream[side];
+        for (int i = 1; i < 8; i++) {
+            const int         bins = AUDIO_DECODER_NARROW[i - 1];
+            AudioDecoderBlock b    = m->block[i];
+            b.alpha                = ggml_view_1d(ctx, b.alpha, bins, 0);
+            b.inverse_beta         = ggml_view_1d(ctx, b.inverse_beta, bins, 0);
+            y = ggml_cont(ctx, ggml_view_3d(ctx, y, bins, y->ne[1], y->ne[2], y->nb[1], y->nb[2], 0));
+            y = audio_decoder_block(ctx, b, y);
+        }
+        y = audio_decoder_bias(ctx, audio_decoder_conv(ctx, m->output_w, y, 3), m->output_b);
+        ggml_set_output(y);
+        stream[side] = y;  // [48 bins, 4 * frames, real and imaginary]
+    }
+    m->low_left  = stream[0];
+    m->low_right = stream[1];
+    m->low_graph = ggml_new_graph_custom(ctx, 4096, false);
+    ggml_build_forward_expand(m->low_graph, m->low_left);
+    ggml_build_forward_expand(m->low_graph, m->low_right);
+    if (!ggml_backend_sched_alloc_graph(m->low_sched, m->low_graph)) {
+        fprintf(stderr, "[AudioDecoder] FATAL: low band graph allocation failed for %d frames\n", frames);
+        runo::fatal();
+    }
+    m->low_ctx    = ctx;
+    m->low_frames = frames;
+}
+
+// latent [frames, channels] to the decoder's complex spectrum below 375 hz, [side][re or im][4 * frames][32]
+static std::vector<float> audio_decoder_low(AudioDecoder * m, const float * latent, int frames) {
+    if (m->low_frames != frames) {
+        audio_decoder_low_build(m, frames);
+    }
+    ggml_backend_tensor_set(m->low_input, latent, 0, (size_t) frames * m->latent_channels * sizeof(float));
+    ggml_backend_sched_graph_compute(m->low_sched, m->low_graph);
+    const int64_t      bins = m->low_left->ne[0], steps = m->low_left->ne[1];
+    std::vector<float> full((size_t) ggml_nelements(m->low_left)), out((size_t) 2 * 2 * steps * 32);
+    struct ggml_tensor * sides[2] = { m->low_left, m->low_right };
+    for (int side = 0; side < 2; side++) {
+        ggml_backend_tensor_get(sides[side], full.data(), 0, ggml_nbytes(sides[side]));
+        for (int part = 0; part < 2; part++) {
+            for (int64_t t = 0; t < steps; t++) {
+                for (int k = 0; k < 32; k++) {
+                    out[(((size_t) side * 2 + part) * steps + t) * 32 + k] = full[((size_t) part * steps + t) * bins + k];
+                }
+            }
+        }
+    }
+    return out;
+}
+
 static void audio_decoder_free(AudioDecoder * m) {
+    if (m->low_ctx) {
+        ggml_free(m->low_ctx);
+        m->low_ctx = NULL;
+    }
+    if (m->low_sched) {
+        ggml_backend_sched_free(m->low_sched);
+        m->low_sched = NULL;
+    }
+    m->low_frames = 0;
     if (m->graph_ctx) {
         ggml_free(m->graph_ctx);
     }

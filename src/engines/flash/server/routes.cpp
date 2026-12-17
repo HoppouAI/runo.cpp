@@ -765,7 +765,7 @@ void register_routes(runo::Routes & svr, State & st) {
         res.set_content(std::string((const char *) latent.data(), latent.size() * sizeof(float)), "application/octet-stream");
     });
     svr.Post("/encode", [&st](const httplib::Request & req, httplib::Response & res) {
-        if (!st.audio.has_encoder()) return json_error(res, 400, "encoder.gguf is not installed");
+        if (!st.audio.has_encoder()) return json_error(res, 400, "no song encoder is installed, put encoder-ms2.gguf or encoder.gguf in the models folder");
         if (req.body.empty() || req.body.size() % (2 * sizeof(float))) return json_error(res, 400, "the body must be raw f32 interleaved stereo at 48 khz");
         std::vector<float> pcm(req.body.size() / sizeof(float));
         memcpy(pcm.data(), req.body.data(), req.body.size());
@@ -819,6 +819,7 @@ void register_routes(runo::Routes & svr, State & st) {
             { "drafter", st.lm.has_drafter() },
             { "translator", st.audio.has_translator() },
             { "encoder", st.audio.has_encoder() },
+            { "encoder_name", st.audio.encoder_name() },
             { "audiotok", st.audiotok.available() && st.audio.has_projector() },
             { "audiotok_version", st.audiotok.version() },
             { "loops", st.models.loops },
@@ -959,6 +960,9 @@ int start(int argc, char ** argv, runo::Routes & svr) {
     }
     if (std::filesystem::exists(dir / "encoder.gguf") && !st.audio.load_encoder((dir / "encoder.gguf").string())) {
         fprintf(stderr, "flash-server: encoder.gguf could not be loaded, continuing without it\n");
+    }
+    if (std::filesystem::exists(dir / "encoder-ms2.gguf") && !st.audio.load_ms2((dir / "encoder-ms2.gguf").string())) {
+        fprintf(stderr, "flash-server: encoder-ms2.gguf could not be loaded, continuing without it\n");
     }
     // the audio tokenizer lm loads on its first /tokenize, only the small projector loads now
     if (std::filesystem::exists(dir / "lm-audiotok.gguf") && std::filesystem::exists(dir / "audiotok-proj.gguf")) {

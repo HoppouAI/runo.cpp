@@ -4,6 +4,7 @@
 #include "audio-decoder.h"
 #include "audio-projector.h"
 #include "dit-generate.h"
+#include "ms2-encoder.h"
 #include "spec-encoder.h"
 #include "translator.h"
 
@@ -43,6 +44,7 @@ struct Audio::Impl {
     AudioDecoder decoder = {};
     Translator   translator;
     SpecEncoder    encoder;
+    Ms2Encoder     ms2;
     AudioProjector projector;
     TextCache      prompts, lyrics;
     bool         loaded = false;
@@ -86,6 +88,7 @@ Audio::Audio() : d(new Impl) {}
 Audio::~Audio() {
     translator_free(&d->translator);
     spec_encoder_free(&d->encoder);
+    ms2_encoder_free(&d->ms2);
     audio_projector_free(&d->projector);
     if (d->loaded) {
         audio_decoder_free(&d->decoder);
@@ -165,16 +168,47 @@ bool Audio::load_encoder(const std::string & path) {
     return d->encoder.loaded || spec_encoder_load(&d->encoder, path.c_str());
 }
 
+bool Audio::load_ms2(const std::string & path) {
+    std::lock_guard<std::mutex> lock(d->mutex);
+    return d->ms2.loaded || ms2_encoder_load(&d->ms2, path.c_str());
+}
+
 bool Audio::has_encoder() const {
-    return d->encoder.loaded;
+    return d->encoder.loaded || d->ms2.loaded;
+}
+
+std::string Audio::encoder_name() const {
+    return d->ms2.loaded ? "ms2" : d->encoder.loaded ? "v2" : "";
 }
 
 std::vector<float> Audio::encode(std::vector<float> pcm) {
     std::lock_guard<std::mutex> lock(d->mutex);
     const auto                  started = std::chrono::steady_clock::now();
     const double                seconds = (double) pcm.size() / 2 / SAMPLE_RATE;
-    std::vector<float>          latent  = spec_encoder_run(&d->encoder, std::move(pcm));
-    fprintf(stderr, "[flash] encoded %.1f s of audio in %.1f s\n", seconds, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+    std::vector<float>          latent;
+    const char *                used = "v2";
+    if (d->ms2.loaded && !d->decoder_path.empty()) {
+        // ms2 renders its bass through the decoder, a private copy loads when the dit and decoder are out
+        AudioDecoder   spare   = {};
+        const bool     borrow  = d->loaded;
+        AudioDecoder * decoder = &d->decoder;
+        if (!borrow) {
+            audio_decoder_load(&spare, d->decoder_path.c_str());
+            decoder = &spare;
+        }
+        try {
+            latent = ms2_encoder_run(&d->ms2, decoder, d->encoder.loaded ? pcm : std::move(pcm));
+            used   = "ms2";
+        } catch (const std::exception & e) {
+            fprintf(stderr, "[flash] ms2 encoder failed (%s), using v2\n", e.what());
+        }
+        if (!borrow) audio_decoder_free(&spare);
+    }
+    if (latent.empty()) {
+        if (!d->encoder.loaded) throw std::runtime_error("no song encoder could run");
+        latent = spec_encoder_run(&d->encoder, std::move(pcm));
+    }
+    fprintf(stderr, "[flash] encoded %.1f s of audio in %.1f s with %s\n", seconds, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(), used);
     return latent;
 }
 
