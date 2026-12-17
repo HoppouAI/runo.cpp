@@ -115,6 +115,17 @@ bool run_request(Pipeline & pipeline, const Request & request, const Callbacks &
         }
     } else if (!request.src_latents.empty()) {
         // the source is the performance, nothing for the token stage to write
+    } else if (cb.feed) {
+        if (!streaming) {
+            if (err) *err = "fed codec tokens only render as a stream";
+            return false;
+        }
+        double t0 = now_seconds();
+        if (!pipeline.stream(song, out.plan, overrides, cb, nullptr, 0, out.semantic, out.latents, out.audio, err)) {
+            return false;
+        }
+        out.nar_seconds = now_seconds() - t0;
+        streamed        = true;
     } else if (streaming) {
         const int skip = request.cut_prompt ? (int) request.prompt_tokens.size() : 0;
         double    t0   = now_seconds();

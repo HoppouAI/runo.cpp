@@ -356,6 +356,26 @@ bool Pipeline::stream(const SongRequest & request, const PlanResult & plan, cons
     if (given) {
         sem.codec = *given;
         codec     = *given;
+    } else if (cb.feed) {
+        for (bool going = true; going && !broken;) {
+            std::vector<int32_t> more;
+            going = cb.feed(more);
+            for (int32_t c : more) {
+                if (c < 0 || c >= proto::CODEC_SIZE) {
+                    if (err) *err = "fed codec token out of range";
+                    return false;
+                }
+                codec.push_back(c);
+            }
+            if ((int) codec.size() >= pieces.needed()) {
+                push(false);
+            }
+        }
+        if (cb.cancelled && cb.cancelled()) {
+            if (err) *err = "cancelled";
+            return false;
+        }
+        sem.codec = codec;
     } else {
         if (overrides.prompt_codec) {
             codec = *overrides.prompt_codec;

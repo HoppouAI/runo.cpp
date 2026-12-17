@@ -785,10 +785,28 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
         }
     };
 
+    // the other renderer's codec reads each token one frame later, so it gets them one behind with the first doubled
+    int  handed = 0;
+    auto pull   = [&](std::vector<int> & more) {
+        std::unique_lock<std::mutex> lock(stream_mu);
+        for (;;) {
+            if (stream_abort || cancelled()) return false;
+            const int available = (int) music.size();
+            if (available > handed) {
+                for (int j = handed; j < available; j++) more.push_back(music[std::max(0, j - 1)]);
+                handed = available;
+                return true;
+            }
+            if (stream_closed) return false;
+            stream_cv.wait_for(lock, std::chrono::milliseconds(100));
+        }
+    };
+
     auto start_renderer = [&] {
         renderer = std::thread([&] {
             try {
-                render_loop();
+                if (cb.outside) cb.outside(score, pull, publish);
+                else render_loop();
             } catch (...) {
                 std::lock_guard<std::mutex> lock(stream_mu);
                 render_error = std::current_exception();
@@ -1154,7 +1172,7 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
 
     if (!req.suffix_tokens.empty()) {
         render_repaint(kept);
-    } else if (req.stream) {
+    } else if (req.stream || cb.outside) {
         if (!renderer.joinable()) start_renderer();
         stop_renderer(false);
         if (render_error) std::rethrow_exception(render_error);

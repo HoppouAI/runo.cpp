@@ -6,6 +6,7 @@
 #include "flash/master.h"
 #include "flash/song.h"
 #include "server/jobs.h"
+#include "../../../server/bridge.h"
 #include "../../../server/memory.h"
 #include "../../../server/routes.h"
 
@@ -215,6 +216,30 @@ LoraPick pick_lora(const State & st, const json & j) {
     return p;
 }
 
+// renderer "yue2" sends the music tokens through yue2's renderer and vae instead of flash's dit and decoder
+struct Outside {
+    bool        on = false;
+    std::string tags, lyrics, model, vae, solver;
+    int         steps = 0;
+};
+
+Outside parse_outside(const json & j) {
+    Outside o;
+    const std::string renderer = j.value("renderer", std::string("flash"));
+    if (renderer != "flash" && renderer != "yue2") throw std::runtime_error("renderer must be flash or yue2");
+    o.on = renderer == "yue2";
+    if (!o.on) return o;
+    if (!runo::yue2_renderer()) throw std::runtime_error("the yue2 renderer needs the yue2 engine running in this server");
+    const json y = j.contains("yue2") && j["yue2"].is_object() ? j["yue2"] : json::object();
+    o.tags   = y.value("tags", std::string());
+    o.lyrics = y.value("lyrics", std::string());
+    o.model  = y.value("model", std::string());
+    o.vae    = y.value("vae", std::string());
+    o.solver = y.value("solver", std::string());
+    o.steps  = std::clamp(y.value("steps", 0), 0, 200);
+    return o;
+}
+
 SongRequest parse_request(const json & j) {
     SongRequest r;
     r.caption = j.value("caption", j.value("style", std::string()));
@@ -354,7 +379,14 @@ SongRequest parse_request(const json & j) {
     return r;
 }
 
-void run_song(State & st, Job & job, SongRequest req, LoraPick lora) {
+void run_song(State & st, Job & job, SongRequest req, LoraPick lora, Outside outside = {}) {
+    std::vector<std::string> notes;
+    // continuing or repainting a real song needs flash's own latents, so those stay on the dit
+    if (outside.on && (!req.suffix_tokens.empty() || !req.prefix_tokens.empty() || !req.init_latent.empty())) {
+        outside.on = false;
+        notes.push_back("this kind of song keeps flash's own renderer, yue2 only renders new songs and covers");
+    }
+    const bool via_yue2 = outside.on && req.render && !req.plan_only && req.music;
     SongCallbacks cb;
     cb.progress  = [&job](const std::string & stage, int done, int total) { job.set_progress(stage, done, total); };
     cb.cancelled = [&job] { return job.cancel.load(); };
@@ -374,7 +406,7 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora) {
         auto started = std::chrono::steady_clock::now();
         std::string err;
         // the dit renders beside the lm only when both fit, otherwise the lm finishes and steps aside first
-        const bool both = st.mem.mode == "keep" || (st.mem.mode == "fit" && pair_fits(st, req.render));
+        const bool both = st.mem.mode == "keep" || (st.mem.mode == "fit" && pair_fits(st, req.render && !via_yue2));
         // songs that swap models cannot run beside another one, they wait for it and go alone
         std::shared_lock<std::shared_mutex> beside(st.mem.songs, std::defer_lock);
         std::unique_lock<std::shared_mutex> alone(st.mem.songs, std::defer_lock);
@@ -392,6 +424,30 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora) {
         if (!both) fprintf(stderr, "[flash] %s mode, the dit loads after the language model is done\n", st.mem.mode.c_str());
         // the lm goes first, a dit left from an older setup would push it into system memory
         if (!both && st.lm.loaded() && st.lm.on_gpu() && st.audio.loaded() && st.audio.can_unload()) st.audio.unload();
+        if (via_yue2) {
+            // yue2 needs the room the dit would take, and its songs never run beside dit songs
+            if (st.mem.mode != "keep" && st.audio.loaded() && st.audio.can_unload()) st.audio.unload();
+            cb.outside = [&](const std::string & score, const std::function<bool(std::vector<int> &)> & pull, const std::function<void(const float *, size_t)> & audio) {
+                // the lm is done by now when it could not share the card
+                if (!req.overlap && st.mem.mode != "keep" && st.lm.on_gpu()) st.lm.unload();
+                runo::CodecRender r;
+                r.tags      = outside.tags.empty() ? req.caption : outside.tags;
+                r.lyrics    = outside.lyrics.empty() ? req.lyrics : outside.lyrics;
+                r.abc       = score;
+                r.model     = outside.model;
+                r.vae       = outside.vae;
+                r.solver    = outside.solver;
+                r.steps     = outside.steps;
+                r.seed      = req.seed;
+                r.pull      = pull;
+                r.audio     = audio;
+                r.cancelled = [&job] { return job.cancel.load(); };
+                auto render = runo::yue2_renderer();
+                if (!render) throw std::runtime_error("the yue2 engine stopped before it could render");
+                std::string e;
+                if (!render(r, &e)) throw std::runtime_error("yue2 render failed: " + e);
+            };
+        }
         {
             std::lock_guard<std::mutex> lock(st.lora_mu);
             if (!st.lm.use_lora(lora.path, lora.scale, &err)) throw std::runtime_error(err);
@@ -422,6 +478,7 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora) {
         const size_t frames  = out.pcm.size() / 2;
         json meta = json::object();
         for (auto & [k, v] : out.metadata) meta[k] = v;
+        out.warnings.insert(out.warnings.end(), notes.begin(), notes.end());
         json summary = {
             { "seed", req.seed },
             { "plan", out.plan },
@@ -440,6 +497,7 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora) {
             { "precision", st.models.precision },
             { "lora", lora.name },
             { "lora_scale", lora.scale },
+            { "renderer", via_yue2 ? "yue2" : "flash" },
         };
         std::string body;
         body += part("audio", "audio/wav", wav16(out.pcm.data(), frames));
@@ -466,16 +524,18 @@ void register_routes(runo::Routes & svr, State & st) {
         }
         SongRequest song;
         LoraPick    lora;
+        Outside     outside;
         try {
-            song = parse_request(body);
-            lora = pick_lora(st, body);
+            song    = parse_request(body);
+            lora    = pick_lora(st, body);
+            outside = parse_outside(body);
         } catch (const std::exception & e) {
             return json_error(res, 400, e.what());
         }
         auto job = st.jobs.create("synth");
-        // songs with the same lora run together and share the lm's decodes, low mode keeps them one at a time
-        const std::string group = st.mem.parallel > 1 && st.mem.mode != "low" ? "synth|" + lora.path + "|" + std::to_string(lora.scale) : "";
-        st.jobs.push(job, guarded(st, [&st, song, lora](Job & jb) { run_song(st, jb, song, lora); }, !group.empty()), group);
+        // songs with the same lora and renderer run together and share the lm's decodes, low mode keeps them one at a time
+        const std::string group = st.mem.parallel > 1 && st.mem.mode != "low" ? "synth|" + lora.path + "|" + std::to_string(lora.scale) + (outside.on ? "|yue2" : "") : "";
+        st.jobs.push(job, guarded(st, [&st, song, lora, outside](Job & jb) { run_song(st, jb, song, lora, outside); }, !group.empty()), group);
         res.set_content(json({ { "id", job->id } }).dump(), "application/json");
     });
     // experiments: sample straight from a full prompt, text or music tokens
@@ -695,6 +755,7 @@ void register_routes(runo::Routes & svr, State & st) {
             { "loops", st.models.loops },
             { "max_batch", 1 },
             { "parallel", st.mem.mode == "low" ? 1 : st.mem.parallel },
+            { "yue2_renderer", (bool) runo::yue2_renderer() },
             { "pending", st.jobs.pending() },
             { "memory", st.mem.mode },
             { "idle_unload", st.mem.idle },

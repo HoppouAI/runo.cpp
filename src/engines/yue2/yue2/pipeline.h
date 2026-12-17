@@ -23,6 +23,7 @@ struct Callbacks {
     std::function<void(const std::string & abc)>     on_plan;  // score is final, before the semantic stage starts
     std::function<void(const Audio & audio, int index)> on_audio;  // streamed audio, in order, as soon as each piece settles
     std::function<void(int clip, int clips)>            on_clip;   // a batch moved on to rendering this clip
+    std::function<bool(std::vector<int32_t> & more)>    feed;      // codec tokens written by another engine, blocks for more, false once there are none
 };
 
 struct PlanResult {

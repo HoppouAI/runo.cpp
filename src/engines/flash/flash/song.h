@@ -95,6 +95,8 @@ struct SongCallbacks {
     std::function<void(const std::string & abc)>                         scored;
     std::function<void(const float * pcm, size_t frames)>                 audio;  // stereo frames published in order
     std::function<bool()>                                                 cancelled;
+    // renders the music tokens in place of the dit, pull blocks for new ones and returns false once the song is written
+    std::function<void(const std::string & score, const std::function<bool(std::vector<int> &)> & pull, const std::function<void(const float *, size_t)> & audio)> outside;
 };
 
 std::map<std::string, StageSampling> default_sampling();
