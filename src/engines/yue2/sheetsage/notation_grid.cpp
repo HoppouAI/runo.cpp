@@ -180,15 +180,13 @@ int clamp_index(int t, size_t n) {
 }
 
 bool fill_intervals(const std::vector<Interval> & rows, const std::vector<double> & times, const std::string & def,
-                    std::vector<std::string> & out, std::string * err) {
+                    std::vector<std::string> & out, std::string *) {
     out.assign(times.size(), def);
     for (const Interval & r : rows) {
         int a = clamp_index(quantize_time(r.start, times), out.size());
         int b = clamp_index(quantize_time(r.end, times), out.size());
-        if (b <= a) {
-            if (err) *err = "Interval " + fmt(r.start) + "-" + fmt(r.end) + " (" + r.label + ") is shorter than the ABC subbeat grid";
-            return false;
-        }
+        // a label flicker shorter than one subbeat rounds to nothing, skip it instead of failing the song
+        if (b <= a) continue;
         std::fill(out.begin() + a, out.begin() + b, r.label);
     }
     if (out.size() > 1) out.back() = out[out.size() - 2];
