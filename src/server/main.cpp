@@ -1,4 +1,5 @@
 // runo-server: every Runo engine in one process on one port, each one under its own prefix
+#include "jobs.h"
 #include "logs.h"
 #include "memory.h"
 #include "routes.h"
@@ -9,6 +10,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <cstdio>
@@ -428,6 +430,57 @@ int main(int argc, char ** argv) {
             start_async(*e);
         }
         json_reply(res, 200, engine_json(*e));
+    });
+    // ws://host/jobs/ws?engine=flash&id=a,b streams each job's status about 4 times a second until it ends
+    svr.WebSocket("/jobs/ws", [](const httplib::Request & req, httplib::ws::WebSocket & ws) {
+        std::string              engine = req.has_param("engine") ? req.get_param_value("engine") : "flash";
+        const bool               keep   = req.get_param_value("keep") == "1";
+        std::vector<std::string> watched;
+        auto                     watch = [&](const std::string & list) {
+            size_t at = 0;
+            while (at <= list.size()) {
+                size_t      comma = list.find(',', at);
+                std::string id    = list.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+                if (!id.empty() && std::find(watched.begin(), watched.end(), id) == watched.end()) watched.push_back(id);
+                if (comma == std::string::npos) break;
+                at = comma + 1;
+            }
+        };
+        watch(req.get_param_value("id"));
+        ws.set_read_timeout(0, 250000);
+        while (ws.is_open()) {
+            for (auto it = watched.begin(); it != watched.end();) {
+                std::string body = runo::job_status(engine, *it);
+                bool        over = body.empty();
+                if (over) body = json({ { "id", *it }, { "engine", engine }, { "status", "unknown" } }).dump();
+                else {
+                    json j = json::parse(body, nullptr, false);
+                    const std::string status = j.is_object() ? j.value("status", "") : "";
+                    over = status != "queued" && status != "running";
+                    if (j.is_object() && !j.contains("engine")) {
+                        j["engine"] = engine;
+                        body        = j.dump(-1, ' ', false, json::error_handler_t::replace);
+                    }
+                }
+                if (!ws.send(body)) return;
+                it = over ? watched.erase(it) : it + 1;
+            }
+            if (watched.empty() && !keep) break;
+            std::string msg;
+            const auto  r = ws.read(msg);
+            if (r == httplib::ws::Fail) return;
+            if (r == httplib::ws::Text) {
+                json m = json::parse(msg, nullptr, false);
+                if (!m.is_object()) continue;
+                if (m.contains("engine") && m["engine"].is_string()) engine = m["engine"].get<std::string>();
+                if (m.contains("watch") && m["watch"].is_array()) {
+                    for (const auto & id : m["watch"]) {
+                        if (id.is_string()) watch(id.get<std::string>());
+                    }
+                }
+            }
+        }
+        ws.close();
     });
     const char * engine_route = R"(/(ace|yue2|flash)(/.*)?)";
     svr.Get(engine_route, dispatch);

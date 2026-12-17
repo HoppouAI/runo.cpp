@@ -72,6 +72,7 @@
 #define mp3dec_decode_frame ace_mp3dec_decode_frame
 #define mp3dec_f32_to_s16   ace_mp3dec_f32_to_s16
 
+#include "../../../server/jobs.h"
 #include "../../../server/memory.h"
 #include "../../../server/routes.h"
 #include "../../fatal.h"

@@ -1,6 +1,7 @@
 #include "common/log.h"
 #include "server/handlers.h"
 #include "../../../server/bridge.h"
+#include "../../../server/jobs.h"
 #include "../../../server/memory.h"
 
 #include <atomic>
@@ -136,6 +137,10 @@ int start(int argc, char ** argv, runo::Routes & svr) {
     }
     if (args.has("--preload") || args.has("--prewarm")) st.service.preload("");
     runo::memory_register("yue2", [] { return release_idle(); });
+    runo::jobs_register("yue2", [](const std::string & id) {
+        auto job = g_state ? g_state->jobs.find(id) : nullptr;
+        return job ? job->status_json() : std::string();
+    });
     runo::set_yue2_renderer(render_codes);
     const int idle = args.get_int("--idle-unload", 0);
     if (idle > 0) {
@@ -165,6 +170,7 @@ int start(int argc, char ** argv, runo::Routes & svr) {
 
 void stop() {
     if (!g_state) return;
+    runo::jobs_unregister("yue2");
     runo::memory_unregister("yue2");
     runo::set_yue2_renderer(nullptr);
     std::unique_lock<std::shared_mutex> bridged(g_bridged);

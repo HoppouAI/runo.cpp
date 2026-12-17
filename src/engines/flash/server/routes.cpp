@@ -7,6 +7,7 @@
 #include "flash/song.h"
 #include "server/jobs.h"
 #include "../../../server/bridge.h"
+#include "../../../server/jobs.h"
 #include "../../../server/memory.h"
 #include "../../../server/routes.h"
 
@@ -678,7 +679,7 @@ void register_routes(runo::Routes & svr, State & st) {
             res.set_content(job->result_body, job->result_mime);
             return;
         }
-        res.set_content(job->status_json(), "application/json");
+        res.set_content(job->status_json(st.jobs.position(job->id)), "application/json");
     });
     svr.Post("/job", [&st](const httplib::Request & req, httplib::Response & res) {
         auto job = st.jobs.find(req.get_param_value("id"));
@@ -904,6 +905,10 @@ int start(int argc, char ** argv, runo::Routes & svr) {
         return 1;
     }
     register_routes(svr, st);
+    runo::jobs_register("flash", [&st](const std::string & id) {
+        auto job = st.jobs.find(id);
+        return job ? job->status_json(st.jobs.position(id)) : std::string();
+    });
     fprintf(stderr, "flash-server %s ready, lm %s (%s)%s, dit on %s, decoder on %s. Based on ACE Music v1 Flash, https://acemusic.ai\n", st.version.c_str(),
             st.models.lm.c_str(), st.models.precision.c_str(), st.models.drafter.empty() ? "" : " with drafter", st.audio.device().c_str(), st.audio.decoder_device().c_str());
     return 0;
@@ -911,6 +916,7 @@ int start(int argc, char ** argv, runo::Routes & svr) {
 
 void stop() {
     if (!g_state) return;
+    runo::jobs_unregister("flash");
     runo::memory_unregister("flash");
     g_state->mem.quit = true;
     if (g_state->mem.idler.joinable()) g_state->mem.idler.join();

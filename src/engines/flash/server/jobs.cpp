@@ -11,6 +11,7 @@ namespace flash::server {
 
 const char * job_status_name(JobStatus s) {
     switch (s) {
+        case JobStatus::Queued:    return "queued";
         case JobStatus::Running:   return "running";
         case JobStatus::Done:      return "done";
         case JobStatus::Failed:    return "failed";
@@ -27,7 +28,7 @@ double steady_seconds() {
 
 const char * stage_unit(const std::string & stage) {
     if (stage == "plan" || stage == "abc" || stage == "music") return "tokens";
-    if (stage == "render") return "windows";
+    if (stage == "render") return "frames";
     return "";
 }
 
@@ -35,12 +36,21 @@ double rate_of(int done, double seconds) {
     return seconds > 0.05 && done > 0 ? done / seconds : 0.0;
 }
 
+constexpr double RATE_WINDOW = 3.0;
+
 }  // namespace
 
 void Job::start() {
     std::lock_guard<std::mutex> lock(progress_mutex);
     started       = steady_seconds();
     stage_started = started;
+    JobStatus queued = JobStatus::Queued;
+    status.compare_exchange_strong(queued, JobStatus::Running);
+}
+
+bool Job::active() const {
+    const JobStatus s = status.load();
+    return s == JobStatus::Queued || s == JobStatus::Running;
 }
 
 void Job::set_progress(const std::string & stage, int done, int total) {
@@ -49,10 +59,14 @@ void Job::set_progress(const std::string & stage, int done, int total) {
     if (stage != progress_stage) {
         if (!progress_stage.empty()) stage_history.push_back({ progress_stage, progress_done, now - stage_started });
         stage_started = now;
+        recent.clear();
+        recent.push_back({ now, done });
     }
     progress_stage = stage;
     progress_done  = done;
     progress_total = total;
+    recent.push_back({ now, done });
+    while (recent.size() > 2 && now - recent[1].first > RATE_WINDOW) recent.pop_front();
 }
 
 void Job::set_clip(int clip, int clips) {
@@ -104,21 +118,28 @@ void Job::fail(const std::string & message) {
     status.store(cancel.load() ? JobStatus::Cancelled : JobStatus::Failed);
 }
 
-std::string Job::status_json() {
+std::string Job::status_json(int queue_position) {
     nlohmann::json j;
+    const JobStatus st = status.load();
     j["id"]     = id;
     j["kind"]   = kind;
-    j["status"] = job_status_name(status.load());
+    j["status"] = job_status_name(st);
+    if (st == JobStatus::Queued && queue_position > 0) j["position"] = queue_position;
     {
         std::lock_guard<std::mutex> lock(progress_mutex);
         double now     = steady_seconds();
         double elapsed = stage_started > 0 ? now - stage_started : 0.0;
-        double rate    = rate_of(progress_done, elapsed);
+        double rate    = 0.0;
+        if (!recent.empty() && progress_done > 0) {
+            const double span = now - recent.front().first;
+            rate              = span > 0.05 ? std::max(0, progress_done - recent.front().second) / span : 0.0;
+        }
         std::string unit = stage_unit(progress_stage);
         nlohmann::json p = { { "stage", progress_stage }, { "done", progress_done }, { "total", progress_total }, { "unit", unit },
-                             { "rate", rate }, { "elapsed", elapsed } };
-        // token stages stop at an end token, their total is only the budget so there is no honest eta
-        if (rate > 0 && progress_total > progress_done && unit != "tokens") p["eta"] = (progress_total - progress_done) / rate;
+                             { "rate", rate }, { "average", rate_of(progress_done, elapsed) }, { "elapsed", elapsed } };
+        // plan and score stop at an end token, their total is only a budget so there is no honest eta
+        const bool budget = progress_stage == "plan" || progress_stage == "abc";
+        if (rate > 0 && progress_total > progress_done && !budget) p["eta"] = (progress_total - progress_done) / rate;
         if (progress_clips > 1) {
             p["clip"]  = progress_clip;
             p["clips"] = progress_clips;
@@ -190,7 +211,7 @@ std::shared_ptr<Job> JobQueue::create(const std::string & kind) {
         bool evicted = false;
         for (auto it = order_.begin(); it != order_.end(); ++it) {
             auto found = jobs_.find(*it);
-            if (found == jobs_.end() || found->second->status.load() != JobStatus::Running) {
+            if (found == jobs_.end() || !found->second->active()) {
                 if (found != jobs_.end()) jobs_.erase(found);
                 order_.erase(it);
                 evicted = true;
@@ -206,6 +227,14 @@ std::shared_ptr<Job> JobQueue::find(const std::string & id) {
     std::lock_guard<std::mutex> lock(jobs_mutex_);
     auto                        it = jobs_.find(id);
     return it == jobs_.end() ? nullptr : it->second;
+}
+
+int JobQueue::position(const std::string & id) {
+    std::lock_guard<std::mutex> lock(work_mutex_);
+    for (size_t i = 0; i < work_.size(); i++) {
+        if (work_[i].job->id == id) return (int) i + 1;
+    }
+    return 0;
 }
 
 void JobQueue::push(std::shared_ptr<Job> job, std::function<void(Job &)> fn, const std::string & group) {

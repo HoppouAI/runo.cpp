@@ -701,10 +701,19 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
     std::vector<float> pending;
     int               windows = 0;
     std::vector<float> pcm_out;
+    std::atomic<int64_t> published{ 0 };
+    std::atomic<bool>    lm_done{ false };
+    auto render_progress = [&] {
+        const int total = (int) music.size();
+        progress("render", (int) std::min<int64_t>(total, published.load() / SAMPLES_PER_FRAME), total);
+    };
 
     auto publish = [&](const float * data, size_t frames) {
         pcm_out.insert(pcm_out.end(), data, data + frames * 2);
+        published += (int64_t) frames;
         if (cb.audio && frames) cb.audio(data, frames);
+        // once the lm is done the job is only waiting on this, so it reports frames played out of the song
+        if (lm_done.load()) render_progress();
     };
 
     // streaming windows render on their own thread while the lm keeps writing, like the reference workers
@@ -1173,6 +1182,8 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
     if (!req.suffix_tokens.empty()) {
         render_repaint(kept);
     } else if (req.stream || cb.outside) {
+        lm_done = true;
+        render_progress();
         if (!renderer.joinable()) start_renderer();
         stop_renderer(false);
         if (render_error) std::rethrow_exception(render_error);

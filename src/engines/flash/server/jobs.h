@@ -14,14 +14,14 @@
 
 namespace flash::server {
 
-enum class JobStatus { Running, Done, Failed, Cancelled };
+enum class JobStatus { Queued, Running, Done, Failed, Cancelled };
 
 const char * job_status_name(JobStatus s);
 
 struct Job {
     std::string            id;
     std::string            kind;
-    std::atomic<JobStatus> status{ JobStatus::Running };
+    std::atomic<JobStatus> status{ JobStatus::Queued };
     std::atomic<bool>      cancel{ false };
     std::string            result_body;
     std::string            result_mime;
@@ -41,6 +41,7 @@ struct Job {
         double      seconds = 0.0;
     };
     std::vector<StageTime> stage_history;
+    std::deque<std::pair<double, int>> recent;  // (time, done) of the current stage, for a rate over the last few seconds
     std::string            plan_abc;
     std::mutex               stream_mutex;
     std::vector<std::string> stream_chunks;  // wav pieces of a streamed song, in order
@@ -59,7 +60,8 @@ struct Job {
     void set_plan(const std::string & abc);
     void finish(std::string body, std::string mime);
     void fail(const std::string & message);
-    std::string status_json();
+    bool        active() const;
+    std::string status_json(int queue_position = 0);
 };
 
 // FIFO of GPU work, jobs of one group run side by side up to the parallel limit, everything else runs alone
@@ -70,6 +72,7 @@ class JobQueue {
 
     std::shared_ptr<Job> create(const std::string & kind);
     std::shared_ptr<Job> find(const std::string & id);
+    int                  position(const std::string & id);  // 1 for the next job to start, 0 once it runs
     void                 push(std::shared_ptr<Job> job, std::function<void(Job &)> fn, const std::string & group = "");
     void                 set_parallel(int n);
     void                 stop();
