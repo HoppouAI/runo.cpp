@@ -2,18 +2,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <map>
 #include <set>
 
 namespace yue2::sheetsage {
 
 namespace {
-
-std::string fmt(double v) {
-    char buf[64];
-    snprintf(buf, sizeof(buf), "%.6f", v);
-    return buf;
-}
 
 int mode_first_tiebreak(const std::vector<int> & values) {
     std::map<int, int> counts;
@@ -193,31 +188,37 @@ bool fill_intervals(const std::vector<Interval> & rows, const std::vector<double
     return true;
 }
 
-bool notes_to_arr(std::vector<MidiNote> notes, const std::vector<double> & times, const char * voice, std::vector<int> & out, std::string * err) {
+bool notes_to_arr(std::vector<MidiNote> notes, const std::vector<double> & times, const char * voice, std::vector<int> & out, std::string *) {
     out.assign(times.size(), 0);
     std::sort(notes.begin(), notes.end(), [](const MidiNote & a, const MidiNote & b) {
         if (a.start != b.start) return a.start < b.start;
         if (a.end != b.end) return a.end < b.end;
         return a.pitch < b.pitch;
     });
+    int squeezed = 0, dropped = 0;
     for (const MidiNote & n : notes) {
-        int a = clamp_index(quantize_time(n.start, times), out.size());
-        int b = clamp_index(quantize_time(n.end, times), out.size());
-        if (b <= a) {
-            if (err) *err = std::string(voice) + ": MIDI note pitch=" + std::to_string(n.pitch) + " at " + fmt(n.start) + "-" + fmt(n.end) +
-                            " cannot be represented on the decoded subbeat grid";
-            return false;
-        }
+        int       a    = clamp_index(quantize_time(n.start, times), out.size());
+        int       b    = clamp_index(quantize_time(n.end, times), out.size());
+        const int want = b - a;
+        // a blip under one subbeat still gets one, a note that rounds onto the last one starts after it, the song never fails over either
+        if (b <= a) b = std::min(a + 1, (int) out.size() - 1);
+        while (a < b && out[(size_t) a] != 0) a++;
         for (int t = a; t < b; t++) {
             if (out[(size_t) t] != 0) {
-                if (err) *err = std::string(voice) + ": overlapping quantized melody notes at subbeats " + std::to_string(a) + ":" + std::to_string(b);
-                return false;
+                b = t;
+                break;
             }
         }
+        if (a >= b) {
+            dropped++;
+            continue;
+        }
+        if (want > 0 && b - a < want) squeezed++;
         int sustain = n.pitch * 2 + 2;
         std::fill(out.begin() + a, out.begin() + b, sustain);
         out[(size_t) a] = sustain + 1;
     }
+    if (squeezed || dropped) fprintf(stderr, "[sheetsage] %s: %d notes shortened and %d dropped to fit the subbeat grid\n", voice, squeezed, dropped);
     return true;
 }
 
