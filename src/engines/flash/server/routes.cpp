@@ -19,6 +19,7 @@
 #include <chrono>
 #include <csignal>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -122,12 +123,76 @@ struct Residency {
     int                    idle = 0;  // seconds without a job before everything unloads, 0 never
     std::string            device;
     std::shared_mutex      job;  // held while a job uses the models, songs share it, other engines only take memory when it is free
-    std::shared_mutex      songs;  // songs that fit beside each other share it, one that has to swap models takes it alone
     int                    parallel = 2;
     std::atomic<long long> last_used{ 0 };
     std::atomic<int>       beside{ 0 };  // songs running with both models in, nothing gets unloaded under them
     std::atomic<bool>      quit{ false };
     std::thread            idler;
+};
+
+// songs that fit beside each other run freely, songs that swap models write together then render together, the two kinds never mix
+struct Phases {
+    std::mutex              mu;
+    std::condition_variable cv;
+    int                     beside = 0, writing = 0, waiting = 0, rendering = 0;
+};
+
+class Phase {
+  public:
+    Phase(Phases & p, Job & job) : p_(p), job_(job) {}
+
+    ~Phase() {
+        std::lock_guard<std::mutex> lock(p_.mu);
+        if (int * n = count()) (*n)--;
+        p_.cv.notify_all();
+    }
+
+    void enter(bool both) {
+        std::unique_lock<std::mutex> lock(p_.mu);
+        wait(lock, [&] { return both ? p_.writing + p_.waiting + p_.rendering == 0 : p_.beside == 0 && p_.waiting == 0 && p_.rendering == 0; });
+        where_ = both ? Beside : Writing;
+        (*count())++;
+    }
+
+    // the lm unloads for the render, so every song still writing finishes first
+    void written() {
+        std::unique_lock<std::mutex> lock(p_.mu);
+        if (where_ != Writing) return;
+        move(Waiting);
+        wait(lock, [&] { return p_.writing == 0; });
+        move(Rendering);
+    }
+
+  private:
+    enum Where { Out, Beside, Writing, Waiting, Rendering };
+
+    int * count() {
+        switch (where_) {
+            case Beside: return &p_.beside;
+            case Writing: return &p_.writing;
+            case Waiting: return &p_.waiting;
+            case Rendering: return &p_.rendering;
+            default: return nullptr;
+        }
+    }
+
+    void move(Where to) {
+        (*count())--;
+        where_ = to;
+        (*count())++;
+        p_.cv.notify_all();
+    }
+
+    template <typename F> void wait(std::unique_lock<std::mutex> & lock, F ready) {
+        while (!ready()) {
+            if (job_.cancel.load()) throw std::runtime_error("cancelled");
+            p_.cv.wait_for(lock, std::chrono::milliseconds(250));
+        }
+    }
+
+    Phases & p_;
+    Job &    job_;
+    Where    where_ = Out;
 };
 
 struct State {
@@ -140,6 +205,7 @@ struct State {
     std::filesystem::path   loras;
     std::string             version = "0.1.0";
     Residency               mem;
+    Phases                  phases;
     std::mutex              lora_mu;
 };
 
@@ -150,11 +216,13 @@ long long now_seconds() {
 // whole footprints, never what a model holds right after loading, the lm keeps growing once it samples
 bool pair_fits(State & st, bool audio = true) {
     const size_t lm_b = st.lm.on_gpu() ? st.lm.weight_bytes() : 0, audio_b = audio ? st.audio.weight_bytes() : 0;
-    const size_t need = (st.lm.loaded() ? 0 : lm_b) + (st.audio.loaded() ? 0 : audio_b);
+    // loaded models still grow by their kv and window working set, two songs on a 12 GB card peaked 400 MB short of full
+    const size_t grow = (st.lm.loaded() && st.lm.on_gpu() ? (size_t) 1300 << 20 : 0) + (audio && st.audio.loaded() ? (size_t) 1550 << 20 : 0) + ((size_t) 768 << 20);
+    const size_t need = (st.lm.loaded() ? 0 : lm_b) + (st.audio.loaded() ? 0 : audio_b) + grow;
     const bool   fits = runo::memory_make_room("flash", need, st.mem.device);
     if (!fits)
-        fprintf(stderr, "[flash] the language model and dit need about %.0f MB together, %.0f MB free beside what is loaded, they take turns\n", (double) (lm_b + audio_b) / 1048576.0,
-                (double) (runo::memory_free(st.mem.device) + (lm_b + audio_b - need)) / 1048576.0);
+        fprintf(stderr, "[flash] running the language model and dit together needs about %.0f MB more, %.0f MB free, they take turns\n", (double) need / 1048576.0,
+                (double) runo::memory_free(st.mem.device) / 1048576.0);
     return fits;
 }
 
@@ -162,7 +230,9 @@ bool pair_fits(State & st, bool audio = true) {
 void make_room(State & st, bool for_lm, size_t need) {
     fprintf(stderr, "[flash] loading the %s needs about %.0f MB, %.0f MB free on %s\n", for_lm ? "language model" : "dit and decoder", (double) need / 1048576.0,
             (double) runo::memory_free(st.mem.device) / 1048576.0, st.mem.device.empty() ? "the first gpu" : st.mem.device.c_str());
-    if (st.mem.mode != "keep" && (st.mem.mode == "low" || (st.mem.beside == 0 && runo::memory_free(st.mem.device) < need))) {
+    // the estimates run a bit short on big render windows, a few MB of slack spilled the dit into system memory
+    const size_t headroom = (size_t) 1024 << 20;
+    if (st.mem.mode != "keep" && (st.mem.mode == "low" || (st.mem.beside == 0 && runo::memory_free(st.mem.device) < need + headroom))) {
         if (for_lm) st.audio.unload();
         else if (st.lm.on_gpu()) st.lm.unload();
     }
@@ -408,12 +478,10 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora, Outside out
         std::string err;
         // the dit renders beside the lm only when both fit, otherwise the lm finishes and steps aside first
         const bool both = st.mem.mode == "keep" || (st.mem.mode == "fit" && pair_fits(st, req.render && !via_yue2));
-        // songs that swap models cannot run beside another one, they wait for it and go alone
-        std::shared_lock<std::shared_mutex> beside(st.mem.songs, std::defer_lock);
-        std::unique_lock<std::shared_mutex> alone(st.mem.songs, std::defer_lock);
-        if (both) beside.lock();
-        else alone.lock();
-        req.overlap = both;
+        Phase phase(st.phases, job);
+        phase.enter(both);
+        cb.lm_finished = [&phase] { phase.written(); };
+        req.overlap    = both;
         struct Beside {
             std::atomic<int> & n;
             bool               on;
@@ -422,7 +490,7 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora, Outside out
             }
         } counted{ st.mem.beside, both };
         if (both) st.mem.beside++;
-        if (!both) fprintf(stderr, "[flash] %s mode, the dit loads after the language model is done\n", st.mem.mode.c_str());
+        if (!both) fprintf(stderr, "[flash] %s mode, songs write together and the dit renders them once the language model is done\n", st.mem.mode.c_str());
         // the lm goes first, a dit left from an older setup would push it into system memory
         if (!both && st.lm.loaded() && st.lm.on_gpu() && st.audio.loaded() && st.audio.can_unload()) st.audio.unload();
         if (via_yue2) {

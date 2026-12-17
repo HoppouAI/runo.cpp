@@ -1161,6 +1161,7 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
             break;
         }
     }
+    if (cb.lm_finished) cb.lm_finished();
     if (!req.music) {
         if (score.empty()) throw std::runtime_error("the language model wrote no playable score");
         result.plan             = plan;
