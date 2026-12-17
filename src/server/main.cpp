@@ -1,6 +1,7 @@
 // runo-server: every Runo engine in one process on one port, each one under its own prefix
 #include "jobs.h"
 #include "logs.h"
+#include "lyrics.h"
 #include "memory.h"
 #include "routes.h"
 #include "version.h"
@@ -289,13 +290,15 @@ void usage() {
     fprintf(stderr,
             "runo-server %s: every Runo engine in one process\n\n"
             "Usage: runo-server [--host 127.0.0.1] [--port 8085] [--backend auto|cuda|vulkan|metal|cpu]\n"
-            "                   [--ace-models <dir>] [--yue2-models <dir>] [--flash-models <dir>] ...\n\n"
+            "                   [--ace-models <dir>] [--yue2-models <dir>] [--flash-models <dir>] ...\n"
+            "                   [--lyrics-model <gguf>]\n\n"
             "Engine options take the engine name as a prefix and are handed to that engine as the\n"
             "old servers took them, for example --flash-loras <dir> or --yue2-kv-type q8_0.\n"
             "An engine starts when its models are given. --<engine>-gpu <n> picks the n-th gpu of\n"
             "the backend for that engine, --<engine>-device <name> names the device outright.\n\n"
             "Routes: /ace/..., /yue2/..., /flash/... are the old engine APIs. GET /health, GET /engines,\n"
-            "POST /engines/<name>/start|stop|restart (optional json body {\"args\": [...]}), GET /logs.\n",
+            "POST /engines/<name>/start|stop|restart (optional json body {\"args\": [...]}), GET /logs,\n"
+            "POST /lyrics/align, POST /lyrics/model, GET /lyrics/status for the lyrics aligner.\n",
             RUNO_VERSION);
 }
 
@@ -308,7 +311,7 @@ int main(int argc, char ** argv) {
     int         threads = 0;
     std::vector<std::string> * target = nullptr;
     std::string *              value  = nullptr;
-    std::string                port_s, threads_s, unknown;
+    std::string                port_s, threads_s, lyrics_model, unknown;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "--help" || a == "-h") {
@@ -333,6 +336,7 @@ int main(int argc, char ** argv) {
             else if (a == "--port") value = &port_s;
             else if (a == "--backend") value = &backend;
             else if (a == "--threads") value = &threads_s;
+            else if (a == "--lyrics-model") value = &lyrics_model;
             else {
                 unknown = a;
                 break;
@@ -362,6 +366,10 @@ int main(int argc, char ** argv) {
     runo::logs_start();
     fprintf(stderr, "[runo] runo-server %s\n", RUNO_VERSION);
     for (auto & e : g_engines) configure(e);
+    {
+        const std::string dev = default_device(g_backend, 0);
+        runo::lyrics::configure(lyrics_model, dev.empty() ? "CPU" : dev);
+    }
 
     httplib::Server svr;
     g_server = &svr;
@@ -482,6 +490,7 @@ int main(int argc, char ** argv) {
         }
         ws.close();
     });
+    runo::lyrics::add_routes(svr);
     const char * engine_route = R"(/(ace|yue2|flash)(/.*)?)";
     svr.Get(engine_route, dispatch);
     svr.Post(engine_route, dispatch);

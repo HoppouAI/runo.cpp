@@ -7,7 +7,7 @@ Every engine Runo uses, in one C++ server. ACE-Step 1.5, YuE2 with the SheetSage
 - `src/engines/ace` is [acestep.cpp](https://github.com/ServeurpersoCom/acestep.cpp) with our changes: text to music, the composer LM, repaint and covers, the VAE, understand and align, and BS-RoFormer stem separation
 - `src/engines/yue2` is [YuE2-3B.cpp](https://github.com/HoppouAI/YuE2-3B.cpp): YuE2 songs, the SheetSage2 and SheetSage2-Refined transcriber, the YuE2 VAE and the audio tokenizers
 - `src/engines/flash` is [ACE-Flash.cpp](https://github.com/HoppouAI/ACE-Flash.cpp): the looped Flash LM on llama.cpp, the DiT, the audio decoder, the spec encoder and the Flash audio tokenizer
-- `src/server` is the front server that puts them all on one port
+- `src/server` is the front server that puts them all on one port, plus the lyrics aligner that places each lyric line on a song
 - `third_party/llama.cpp` is llama.cpp at ed2153e with the Flash loop patch, our Volta fixes and the reference hide hook already applied, plus the changes from our ggml fork moved on top (the Volta flash attention kernel, the Volta q8 matvec, ssm_conv kernel sizes 7 and 31, tiled conv1d im2col and col2im on CUDA, the fused snake on the CPU)
 
 The engine code is kept as close to the old repos as possible. ACE is built inside `namespace ace` through small wrapper files in `src/engines/ace/wrap`, so its names never meet the Flash copies of the same headers.
@@ -46,6 +46,7 @@ The old engine APIs are unchanged under a prefix: `/ace/synth`, `/ace/job`, `/yu
 - `GET /engines` lists every engine with its state, device and options, plus the devices and their free memory
 - `POST /engines/<name>/start`, `/stop` and `/restart`, with an optional json body `{"args": [...]}` to change the engine's options, so one engine can restart without touching the others
 - `GET /logs` streams the log of the whole server, `/<engine>/logs` works too
+- `POST /lyrics/align` takes a song as raw f32 mono 16 kHz pcm plus its lyric lines and returns where each line starts and ends. Point it at the model with `--lyrics-model <gguf>` or `POST /lyrics/model`, `scripts/convert_lyrics_ctc.py` makes the gguf
 
 While an engine loads, its routes answer 503 with the state, so a client can poll `/<engine>/health` the way it waited for the old servers to come up.
 
@@ -63,6 +64,7 @@ runo.cpp only exists because of these projects:
 - [ACE-Music-V1-Flash-utils](https://huggingface.co/romananderson/ACE-Music-V1-Flash-utils) by romananderson (Apache-2.0), the AceSpecEncoderV2 that turns real audio into Flash latents
 - [ACE-Music-v1-Flash-MS2-Latent-Encoder](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-MS2-Latent-Encoder) by mcnameface (Apache-2.0 code, weights under the ACE Music v1 Flash Community License), the MS2 encoder Flash prefers over AceSpecEncoderV2
 - [ACE-Music-v1-Flash-hissyfilter](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-hissyfilter) by mcnameface (Apache-2.0 code, weights under the ACE Music v1 Flash Community License), the optional hiss filter on finished Flash songs
+- [w2v-bert-2.0-music-lyrics-ctc](https://huggingface.co/mrfakename/w2v-bert-2.0-music-lyrics-ctc) by mrfakename (MIT), fine-tuned from [w2v-bert-2.0](https://huggingface.co/facebook/w2v-bert-2.0) by Meta, the lyrics aligner
 - [BS-RoFormer](https://github.com/lucidrains/BS-RoFormer) by Phil Wang and the UVR and MSST communities for the separation checkpoints
 - [cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [yyjson](https://github.com/ibireme/yyjson), [minimp3](https://github.com/lieff/minimp3) and [dr_libs](https://github.com/mackron/dr_libs)
 

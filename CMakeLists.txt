@@ -135,7 +135,7 @@ target_include_directories(runo-flash PRIVATE ${FLASH_DIR} ${FLASH_DIR}/acemusic
 target_link_libraries(runo-flash PUBLIC llama-common llama)
 runo_engine(runo-flash)
 
-add_executable(runo-server src/server/main.cpp src/server/logs.cpp)
+add_executable(runo-server src/server/main.cpp src/server/logs.cpp src/server/lyrics.cpp)
 target_link_libraries(runo-server PRIVATE runo-ace runo-yue2 runo-flash)
 runo_engine(runo-server)
 if(WIN32)
