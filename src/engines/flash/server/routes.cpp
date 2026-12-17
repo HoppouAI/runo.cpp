@@ -214,12 +214,12 @@ long long now_seconds() {
 }
 
 // whole footprints, never what a model holds right after loading, the lm keeps growing once it samples
-bool pair_fits(State & st, bool audio = true) {
+bool pair_fits(State & st, bool audio = true, double wait_seconds = 0) {
     const size_t lm_b = st.lm.on_gpu() ? st.lm.weight_bytes() : 0, audio_b = audio ? st.audio.weight_bytes() : 0;
     // loaded models still grow by their kv and window working set, two songs on a 12 GB card peaked 400 MB short of full
     const size_t grow = (st.lm.loaded() && st.lm.on_gpu() ? (size_t) 1300 << 20 : 0) + (audio && st.audio.loaded() ? (size_t) 1550 << 20 : 0) + ((size_t) 768 << 20);
     const size_t need = (st.lm.loaded() ? 0 : lm_b) + (st.audio.loaded() ? 0 : audio_b) + grow;
-    const bool   fits = runo::memory_make_room("flash", need, st.mem.device);
+    const bool   fits = runo::memory_make_room("flash", need, st.mem.device, wait_seconds);
     if (!fits)
         fprintf(stderr, "[flash] running the language model and dit together needs about %.0f MB more, %.0f MB free, they take turns\n", (double) need / 1048576.0,
                 (double) runo::memory_free(st.mem.device) / 1048576.0);
@@ -491,7 +491,8 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora, Outside out
         auto started = std::chrono::steady_clock::now();
         std::string err;
         // the dit renders beside the lm only when both fit, otherwise the lm finishes and steps aside first
-        const bool both = st.mem.mode == "keep" || (st.mem.mode == "fit" && pair_fits(st, req.render && !via_yue2));
+        // a short wait catches yue2 still wrapping up the last song, it lets go a moment later and the whole song would miss streaming
+        const bool both = st.mem.mode == "keep" || (st.mem.mode == "fit" && pair_fits(st, req.render && !via_yue2, 30));
         Phase phase(st.phases, job);
         phase.enter(both);
         cb.lm_finished = [&phase] { phase.written(); };
