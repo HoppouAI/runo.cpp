@@ -122,6 +122,8 @@ struct Residency {
     std::string            mode = "fit";
     int                    idle = 0;  // seconds without a job before everything unloads, 0 never
     std::string            device;
+    std::string            audio_device;
+    bool                   split = false;  // lm and dit on different cards, they never take turns
     std::shared_mutex      job;  // held while a job uses the models, songs share it, other engines only take memory when it is free
     int                    parallel = 2;
     std::atomic<long long> last_used{ 0 };
@@ -215,6 +217,7 @@ long long now_seconds() {
 
 // whole footprints, never what a model holds right after loading, the lm keeps growing once it samples
 bool pair_fits(State & st, bool audio = true, double wait_seconds = 0) {
+    if (st.mem.split) return true;
     const size_t lm_b = st.lm.on_gpu() ? st.lm.weight_bytes() : 0, audio_b = audio ? st.audio.weight_bytes() : 0;
     // loaded models still grow by their kv and window working set, two songs on a 12 GB card peaked 400 MB short of full
     const size_t grow = (st.lm.loaded() && st.lm.on_gpu() ? (size_t) 1300 << 20 : 0) + (audio && st.audio.loaded() ? (size_t) 1550 << 20 : 0) + ((size_t) 768 << 20);
@@ -228,17 +231,18 @@ bool pair_fits(State & st, bool audio = true, double wait_seconds = 0) {
 
 // called right before the lm or the dit loads
 void make_room(State & st, bool for_lm, size_t need) {
+    const std::string & dev = for_lm || st.mem.audio_device.empty() ? st.mem.device : st.mem.audio_device;
     fprintf(stderr, "[flash] loading the %s needs about %.0f MB, %.0f MB free on %s\n", for_lm ? "language model" : "dit and decoder", (double) need / 1048576.0,
-            (double) runo::memory_free(st.mem.device) / 1048576.0, st.mem.device.empty() ? "the first gpu" : st.mem.device.c_str());
+            (double) runo::memory_free(dev) / 1048576.0, dev.empty() ? "the first gpu" : dev.c_str());
     // the estimates run a bit short on big render windows, a few MB of slack spilled the dit into system memory
     const size_t headroom = (size_t) 1024 << 20;
-    if (st.mem.mode != "keep" && (st.mem.mode == "low" || (st.mem.beside == 0 && runo::memory_free(st.mem.device) < need + headroom))) {
+    if (!st.mem.split && st.mem.mode != "keep" && (st.mem.mode == "low" || (st.mem.beside == 0 && runo::memory_free(dev) < need + headroom))) {
         if (for_lm) st.audio.unload();
         else if (st.lm.on_gpu()) st.lm.unload();
     }
-    if (!runo::memory_make_room("flash", need, st.mem.device))
-        fprintf(stderr, "[flash] only %.0f MB free for %.0f MB of %s, it may spill into system memory\n", (double) runo::memory_free(st.mem.device) / 1048576.0,
-                (double) need / 1048576.0, for_lm ? "language model" : "dit and decoder");
+    if (!runo::memory_make_room("flash", need, dev))
+        fprintf(stderr, "[flash] only %.0f MB free for %.0f MB of %s, it may spill into system memory\n", (double) runo::memory_free(dev) / 1048576.0, (double) need / 1048576.0,
+                for_lm ? "language model" : "dit and decoder");
 }
 
 // /tokenize holds the job lock, so our dit can go, and the lm too unless the tokenizer borrows it
@@ -246,7 +250,7 @@ void make_room_audiotok(State & st, size_t need, bool keep_lm) {
     const size_t want = need + ((size_t) 512 << 20);
     if (runo::memory_make_room("flash", want, st.mem.device)) return;
     if (st.mem.mode != "keep") {
-        if (st.audio.can_unload()) st.audio.unload();
+        if (!st.mem.split && st.audio.can_unload()) st.audio.unload();
         if (!keep_lm && runo::memory_free(st.mem.device) < want && st.lm.on_gpu()) st.lm.unload();
     }
     if (!runo::memory_make_room("flash", want, st.mem.device, 900))
@@ -893,7 +897,7 @@ int start(int argc, char ** argv, runo::Routes & svr) {
     if (flag(argc, argv, "--help") || arg(argc, argv, "--models").empty()) {
         fprintf(stderr,
                 "flash-server: ACE Music v1 Flash over HTTP\n\n"
-                "Usage: flash-server --models <gguf dir> [--bits 16|8|4] [--lm <file in the dir>] [--loras <dir>] [--loop-depth 1|2|3] [--no-drafter] [--lm-gpu-layers 999] [--audiotok-gpu-layers 999] [--audiotok-keep] [--context 24576] [--memory keep|fit|low] [--idle-unload <sec>] [--prewarm] [--parallel 2] [--device CUDA0] [--decoder-device CUDA1] [--host 127.0.0.1] [--port 8095]\n\n"
+                "Usage: flash-server --models <gguf dir> [--bits 16|8|4] [--lm <file in the dir>] [--loras <dir>] [--loop-depth 1|2|3] [--no-drafter] [--lm-gpu-layers 999] [--audiotok-gpu-layers 999] [--audiotok-keep] [--context 24576] [--memory keep|fit|low] [--idle-unload <sec>] [--prewarm] [--parallel 2] [--device CUDA0] [--helper-device CUDA1] [--decoder-device CUDA1] [--host 127.0.0.1] [--port 8095]\n\n"
                 "Based on ACE Music v1 Flash, https://acemusic.ai\n");
         return flag(argc, argv, "--help") ? 0 : 1;
     }
@@ -933,7 +937,11 @@ int start(int argc, char ** argv, runo::Routes & svr) {
     LmOptions   lo;
     lo.model   = st.models.lm;
     lo.drafter = st.models.drafter;
-    lo.device  = arg(argc, argv, "--lm-device", arg(argc, argv, "--device"));
+    // --helper-device puts the dit, decoder and encoders on a second card, the lm stays on --device
+    const std::string main_dev  = arg(argc, argv, "--device");
+    const std::string lm_dev    = arg(argc, argv, "--lm-device", main_dev);
+    const std::string audio_dev = arg(argc, argv, "--helper-device", main_dev);
+    lo.device                   = lm_dev;
     if (lo.device == "CPU" || lo.device == "cpu") lo.device.clear();
     lo.threads = std::atoi(arg(argc, argv, "--threads", "-1").c_str());
     lo.batch   = std::atoi(arg(argc, argv, "--batch", "512").c_str());
@@ -946,7 +954,10 @@ int start(int argc, char ** argv, runo::Routes & svr) {
         return 1;
     }
     st.mem.idle   = std::max(0, std::atoi(arg(argc, argv, "--idle-unload", "0").c_str()));
-    st.mem.device = arg(argc, argv, "--device");
+    st.mem.device       = lm_dev;
+    st.mem.audio_device = audio_dev;
+    st.mem.split        = !lm_dev.empty() && !audio_dev.empty() && lm_dev != audio_dev;
+    if (st.mem.split) fprintf(stderr, "[flash] language model on %s, dit and decoder on %s\n", lm_dev.c_str(), audio_dev.c_str());
     st.mem.parallel = std::clamp(std::atoi(arg(argc, argv, "--parallel", "2").c_str()), 1, 8);
     lo.slots        = st.mem.mode == "low" ? 1 : st.mem.parallel;
     st.jobs.set_parallel(lo.slots);
@@ -955,7 +966,7 @@ int start(int argc, char ** argv, runo::Routes & svr) {
         return 1;
     }
     st.models.precision = std::filesystem::path(st.models.lm).stem().string();
-    if (!st.audio.configure(st.models.dit, st.models.decoder, arg(argc, argv, "--device"), &err, arg(argc, argv, "--decoder-device"))) {
+    if (!st.audio.configure(st.models.dit, st.models.decoder, audio_dev, &err, arg(argc, argv, "--decoder-device"))) {
         fprintf(stderr, "flash-server: %s\n", err.c_str());
         return 1;
     }

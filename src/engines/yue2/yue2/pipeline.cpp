@@ -51,6 +51,7 @@ int Pipeline::vae_core_frames() const {
     if (opt_.vae_core_frames > 0) {
         return opt_.vae_core_frames;
     }
+    HelperScope side;
     if (!backend().has_gpu()) {
         return 512;
     }
@@ -62,6 +63,7 @@ int Pipeline::vae_core_frames() const {
 void Pipeline::release() {
     engine_.release();
     if (vae_) {
+        HelperScope side;
         vae_->release();
     }
 }
@@ -324,6 +326,7 @@ bool Pipeline::stream(const SongRequest & request, const PlanResult & plan, cons
         const int          lo = std::max(0, sent - halo);
         std::vector<float> window(pieces.latents().begin() + (size_t) lo * dim, pieces.latents().begin() + (size_t) settled * dim);
         Audio              part;
+        HelperScope        side;
         if (!vae_->decode(window, std::min(256, vae_core_frames()), part, cb.cancelled, nullptr, e)) {
             return false;
         }
@@ -429,6 +432,7 @@ bool Pipeline::stream(const SongRequest & request, const PlanResult & plan, cons
         engine_.free_cache(nar.cache);
     } else {
         engine_.release();
+        HelperScope side;
         vae_->release();
     }
     LOG_INFO("stream: %d pieces, %.1fs of audio in %.1fs", index, audio.seconds(), now_seconds() - start);
@@ -445,8 +449,9 @@ bool Pipeline::decode(const std::vector<float> & latents, const Callbacks & cb, 
     if (cb.on_progress) {
         progress = [&](int done, int total) { cb.on_progress(Stage::Decode, done, total); };
     }
-    int    core = vae_core_frames();
-    size_t free_bytes = 0, total_bytes = 0;
+    int         core = vae_core_frames();
+    HelperScope side;
+    size_t      free_bytes = 0, total_bytes = 0;
     backend_memory(&free_bytes, &total_bytes);
     LOG_INFO("vae decode: %zu frames in tiles of %d (%.1f GiB free)", latents.size() / (size_t) vae_->hparams().latent_dim, core, free_bytes / 1073741824.0);
     bool ok = vae_->decode(latents, core, out, cb.cancelled, progress, err);

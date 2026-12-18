@@ -47,6 +47,7 @@ bool Service::init(const ServiceOptions & options, std::string * err) {
     be.device    = opt_.device;
     be.n_threads = opt_.n_threads;
     if (!backend_init(be, err)) return false;
+    if (!backend_init_helper(opt_.helper_device, err)) return false;
     for (const std::string & dir : opt_.model_dirs) {
         if (!scan_dir(dir, err)) return false;
     }
@@ -140,6 +141,7 @@ void Service::unload_all() {
 
 void Service::release_scratch() {
     if (pipeline_) pipeline_->release();
+    HelperScope side;
     if (transcriber_) transcriber_->release();
     if (tokenizer_) tokenizer_->release();
     if (vae_) vae_->release();
@@ -157,25 +159,28 @@ void Service::rebuild_pipeline() {
 // evicts the other big model when the incoming one plus its working set would not fit in vram
 void Service::make_room(size_t need_bytes, const std::string & keep_kind) {
     release_scratch();
+    // with a helper card the lm and the side models never fight over the same memory
+    const bool  split = backend_has_helper(), side = split && keep_kind != "lm";
+    HelperScope scope(side);
     if (!backend().has_gpu()) return;
     size_t free_bytes = 0, total_bytes = 0;
     backend_memory(&free_bytes, &total_bytes);
     if (free_bytes >= need_bytes) return;
     // other engines in the process drop their idle models first, ours only go when that was not enough
-    if (runo::memory_make_room("yue2", need_bytes, opt_.device) || opt_.keep_loaded) return;
+    if (runo::memory_make_room("yue2", need_bytes, side ? backend_helper_device() : opt_.device) || opt_.keep_loaded) return;
     backend_memory(&free_bytes, &total_bytes);
-    if (keep_kind != "tokenizer" && tokenizer_) {
+    if ((!split || side) && keep_kind != "tokenizer" && tokenizer_) {
         LOG_INFO("evicting the audio tokenizer to make room (%.1f GiB free, %.1f GiB needed)", free_bytes / 1073741824.0, need_bytes / 1073741824.0);
         tokenizer_.reset();
         backend_memory(&free_bytes, &total_bytes);
     }
-    if (free_bytes < need_bytes && keep_kind != "transcriber" && transcriber_) {
+    if ((!split || side) && free_bytes < need_bytes && keep_kind != "transcriber" && transcriber_) {
         LOG_INFO("evicting sheetsage2 to make room (%.1f GiB free, %.1f GiB needed)", free_bytes / 1073741824.0, need_bytes / 1073741824.0);
         transcriber_.reset();
         sheetsage_.reset();
         backend_memory(&free_bytes, &total_bytes);
     }
-    if (free_bytes < need_bytes && keep_kind != "lm" && lm_) {
+    if (!split && free_bytes < need_bytes && keep_kind != "lm" && lm_) {
         LOG_INFO("evicting %s to make room (%.1f GiB free, %.1f GiB needed)", lm_name_.c_str(), free_bytes / 1073741824.0, need_bytes / 1073741824.0);
         pipeline_.reset();
         lm_.reset();
@@ -220,6 +225,7 @@ bool Service::ensure_vae(bool encoder, const std::string & name, std::string * e
     VaeOptions vo;
     vo.device       = opt_.device;
     vo.load_encoder = encoder;
+    HelperScope side;
     if (!vae->load(info->path, vo, err)) return false;
     vae_         = std::move(vae);
     vae_encoder_ = encoder;
@@ -248,6 +254,7 @@ bool Service::ensure_transcriber(const std::string & name, std::string * err) {
     sheetsage::ModelOptions mo;
     mo.device    = opt_.device;
     mo.n_threads = opt_.n_threads;
+    HelperScope side;
     if (!model->load(info->path, mo, err)) return false;
     sheetsage_   = std::move(model);
     transcriber_ = std::make_unique<sheetsage::Transcriber>(*sheetsage_);
@@ -270,6 +277,7 @@ bool Service::ensure_tokenizer(const std::string & name, std::string * err) {
     sheetsage::ModelOptions mo;
     mo.device    = opt_.device;
     mo.n_threads = opt_.n_threads;
+    HelperScope side;
     if (!tok->load(info->path, mo, err)) return false;
     tokenizer_      = std::move(tok);
     tokenizer_name_ = info->name;
@@ -280,6 +288,7 @@ bool Service::tokenize(const Audio & audio, const std::string & name, const std:
                        const std::function<bool()> & cancelled, std::vector<int32_t> & codes, int * frame_hz, std::string * err) {
     if (!ensure_tokenizer(name, err)) return false;
     release_scratch();
+    HelperScope side;
     bool ok = tokenizer_->tokenize(audio, progress, cancelled, codes, err);
     *frame_hz = tokenizer_->frame_hz();
     tokenizer_->release();
@@ -357,6 +366,7 @@ bool Service::stream_codes(const Request & request, const std::string & lm_name,
         stream_slots_[(size_t) slot] = false;
         if (--streams_ == 0) {
             if (pipeline_) pipeline_->release();
+            HelperScope side;
             if (vae_) vae_->release();
         }
         uses_++;
@@ -410,6 +420,7 @@ bool Service::transcribe(const Audio & audio, const sheetsage::TranscribeOptions
                          const std::function<bool()> & cancelled, sheetsage::Transcription & result, std::string * err) {
     if (!ensure_transcriber(options.model, err)) return false;
     release_scratch();
+    HelperScope side;
     bool ok = transcriber_->ready(err) && transcriber_->analyze(audio, options, progress, cancelled, result, err);
     transcriber_->release();
     return ok;
@@ -418,6 +429,7 @@ bool Service::transcribe(const Audio & audio, const sheetsage::TranscribeOptions
 bool Service::vae_encode(const Audio & audio, std::vector<float> & latents, std::string * err) {
     if (!ensure_vae(true, "", err)) return false;
     release_scratch();
+    HelperScope side;
     bool ok = vae_->encode(audio, latents, err);
     vae_->release();
     return ok;
@@ -427,6 +439,7 @@ bool Service::vae_decode(const std::vector<float> & latents, const std::function
                          Audio & out, std::string * err) {
     if (!ensure_vae(false, "", err)) return false;
     release_scratch();
+    HelperScope side;
     int core = opt_.vae_chunk;
     if (core <= 0) {
         size_t free_bytes = 0, total_bytes = 0;
@@ -457,6 +470,7 @@ nlohmann::json Service::props() const {
     return { { "models", models },
              { "loaded", { { "lm", lm_name_ }, { "vae", vae_ != nullptr }, { "transcriber", transcriber_ != nullptr }, { "tokenizer", tokenizer_ != nullptr } } },
              { "backend", backend_ready() ? backend().name() : "" },
+             { "helper", backend_helper_device() },
              { "devices", devices },
              { "cli", { { "kv_size", opt_.kv_size }, { "ubatch", opt_.ubatch }, { "kv_type", opt_.kv_q8 ? "q8_0" : "f16" }, { "vae_chunk", opt_.vae_chunk }, { "keep_loaded", opt_.keep_loaded }, { "threads", backend_ready() ? backend_n_threads() : opt_.n_threads } } },
              { "default", request_defaults() } };

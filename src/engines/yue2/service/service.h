@@ -25,6 +25,7 @@ namespace yue2 {
 
 struct ServiceOptions {
     std::string              device;
+    std::string              helper_device;  // vae, sheetsage2 and the audio tokenizer go here when set
     int                      n_threads   = 0;
     int                      kv_size     = 24576;
     int                      ubatch      = 1024;

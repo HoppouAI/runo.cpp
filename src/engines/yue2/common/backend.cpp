@@ -11,9 +11,12 @@ namespace yue2 {
 
 namespace {
 
-Backend g_backend;
-bool    g_ready     = false;
-int     g_n_threads = 0;
+Backend                       g_backend;
+bool                          g_ready     = false;
+int                           g_n_threads = 0;
+Backend                       g_helper;
+std::string                   g_helper_device;
+thread_local const Backend *  t_active = nullptr;
 
 void ggml_log_bridge(enum ggml_log_level level, const char * text, void *) {
     std::string line(text);
@@ -133,13 +136,51 @@ bool backend_ready() {
 }
 
 const Backend & backend() {
-    return g_backend;
+    return t_active ? *t_active : g_backend;
+}
+
+bool backend_init_helper(const std::string & device, std::string * err) {
+    if (g_helper.gpu || device.empty() || device == "auto" || is_cpu_name(device)) return true;
+    if (!g_ready) {
+        if (err) *err = "the main backend has to start before the helper card";
+        return false;
+    }
+    if (g_backend.gpu && device == ggml_backend_name(g_backend.gpu)) return true;
+    ggml_backend_t gpu = ggml_backend_init_by_name(device.c_str(), nullptr);
+    if (!gpu) {
+        if (err) *err = "helper device '" + device + "' not found";
+        return false;
+    }
+    g_helper.gpu    = gpu;
+    g_helper.cpu    = g_backend.cpu;
+    g_helper_device = device;
+    LOG_INFO("helper card: %s (vae, sheetsage2 and the audio tokenizer)", device.c_str());
+    return true;
+}
+
+bool backend_has_helper() {
+    return g_helper.gpu != nullptr;
+}
+
+std::string backend_helper_device() {
+    return g_helper_device;
+}
+
+HelperScope::HelperScope(bool on) : prev_(t_active) {
+    if (on && g_helper.gpu) t_active = &g_helper;
+}
+
+HelperScope::~HelperScope() {
+    t_active = prev_;
 }
 
 void backend_shutdown() {
     if (!g_ready) {
         return;
     }
+    if (g_helper.gpu) ggml_backend_free(g_helper.gpu);
+    g_helper = {};
+    g_helper_device.clear();
     if (g_backend.gpu) {
         ggml_backend_free(g_backend.gpu);
     }
@@ -175,7 +216,7 @@ int backend_n_threads() {
 }
 
 ggml_backend_sched_t backend_new_sched(int max_nodes) {
-    const Backend &            be          = g_backend;
+    const Backend &            be          = backend();
     ggml_backend_t             backends[2] = { be.main(), be.cpu };
     ggml_backend_buffer_type_t bufts[2]    = { ggml_backend_get_default_buffer_type(be.main()), nullptr };
     int                        n           = be.has_gpu() ? 2 : 1;
@@ -193,7 +234,7 @@ void backend_memory(size_t * free_bytes, size_t * total_bytes) {
     if (!g_ready) {
         return;
     }
-    ggml_backend_dev_t dev = ggml_backend_get_device(g_backend.main());
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend().main());
     if (dev) {
         ggml_backend_dev_memory(dev, free_bytes, total_bytes);
     }

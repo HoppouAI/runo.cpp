@@ -265,6 +265,16 @@ void configure(Engine & e) {
         dev = "CPU";
     }
     e.device = dev;
+    // flash and yue2 put their decoders, encoders and transcriber on a second card
+    const std::string helper = take_arg(e.args, "--helper-gpu");
+    if (!helper.empty() && !has_arg(e.args, "--helper-device") && dev != "CPU") {
+        const std::string hdev = default_device(g_backend, std::atoi(helper.c_str()));
+        if (hdev.empty() || hdev == "CPU") fprintf(stderr, "[runo] no gpu %s for the %s helper, it stays on %s\n", helper.c_str(), e.name, dev.c_str());
+        else if (hdev != dev) {
+            e.args.push_back("--helper-device");
+            e.args.push_back(hdev);
+        }
+    }
     if (e.device_flags && g_threads > 0 && !has_arg(e.args, "--threads")) {
         e.args.push_back("--threads");
         e.args.push_back(std::to_string(g_threads));
@@ -295,7 +305,9 @@ void usage() {
             "Engine options take the engine name as a prefix and are handed to that engine as the\n"
             "old servers took them, for example --flash-loras <dir> or --yue2-kv-type q8_0.\n"
             "An engine starts when its models are given. --<engine>-gpu <n> picks the n-th gpu of\n"
-            "the backend for that engine, --<engine>-device <name> names the device outright.\n\n"
+            "the backend for that engine, --<engine>-device <name> names the device outright.\n"
+            "--flash-helper-gpu <n> and --yue2-helper-gpu <n> move the decoders, encoders and\n"
+            "SheetSage2 to a second gpu while the language models stay on the first.\n\n"
             "Routes: /ace/..., /yue2/..., /flash/... are the old engine APIs. GET /health, GET /engines,\n"
             "POST /engines/<name>/start|stop|restart (optional json body {\"args\": [...]}), GET /logs,\n"
             "POST /lyrics/align, POST /lyrics/model, GET /lyrics/status for the lyrics aligner.\n",

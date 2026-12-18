@@ -37,5 +37,20 @@ std::vector<DeviceInfo> backend_devices();
 int                     backend_n_threads();
 ggml_backend_sched_t    backend_new_sched(int max_nodes);
 void                    backend_memory(size_t * free_bytes, size_t * total_bytes);
+bool                    backend_init_helper(const std::string & device, std::string * err);
+bool                    backend_has_helper();
+std::string             backend_helper_device();
+
+// while alive backend() is the helper card on this thread, does nothing without one
+class HelperScope {
+  public:
+    explicit HelperScope(bool on = true);
+    ~HelperScope();
+    HelperScope(const HelperScope &)             = delete;
+    HelperScope & operator=(const HelperScope &) = delete;
+
+  private:
+    const Backend * prev_ = nullptr;
+};
 
 }  // namespace yue2

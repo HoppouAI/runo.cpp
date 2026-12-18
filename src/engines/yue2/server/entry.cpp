@@ -96,6 +96,7 @@ void usage() {
             "  --max-jobs <n>          Results kept in memory (default 32)\n"
             "Runtime:\n"
             "  --device <name>         cpu, Vulkan0, CUDA0... (default: best gpu, vulkan first)\n"
+            "  --helper-device <name>  Second card for the vae, sheetsage2 and the audio tokenizer\n"
             "  --ctx <n>               KV cache slots (default 24576)\n"
             "  --kv-type f16|q8_0      KV cache type (default f16)\n"
             "  --ubatch <n>            Prefill batch (default 1024)\n"
@@ -117,7 +118,8 @@ int start(int argc, char ** argv, runo::Routes & svr) {
     ServerState & st = *g_state;
     log_set_sink([](LogLevel level, const char * line, void * user) { ((LogRing *) user)->push(std::string("[") + log_level_name(level) + "] " + line); }, &st.logs);
     ServiceOptions so;
-    so.device      = args.get("--device");
+    so.device        = args.get("--device");
+    so.helper_device = args.get("--helper-device");
     so.n_threads   = args.get_int("--threads", 0);
     so.kv_size     = args.get_int("--ctx", 24576);
     so.ubatch      = args.get_int("--ubatch", 1024);
