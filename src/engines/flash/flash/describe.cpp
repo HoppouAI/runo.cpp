@@ -75,12 +75,15 @@ DescribeResult describe(Lm & lm, const DescribeRequest & req, const DescribeProg
         return "# Caption\n" + (p.asked.empty() ? p.caption : p.asked) + "\n\n" + lyrics + "\n\n# Reference\nnone\nuse_abc: false";
     };
     // log probability of a plan field's value given everything before it, settles ties like 83 against 166 bpm
+    std::map<std::string, double> priors;
     auto prior = [&](const Plan & p, const std::string & field) {
         std::string  text = chat_prompt(user_turn(p)) + plan_text(p);
         const size_t line = text.find("\n" + field + ": ", text.find("<think>"));
         if (line == std::string::npos) return 0.0;
         const size_t a = line + field.size() + 3;
         text.resize(text.find('\n', a) + 1);
+        auto hit = priors.find(text);
+        if (hit != priors.end()) return hit->second;
         const std::vector<int> ids = lm.tokenize(text);
         size_t offset = 0, k = 0;
         for (; k < ids.size(); k++) {
@@ -90,6 +93,7 @@ DescribeResult describe(Lm & lm, const DescribeRequest & req, const DescribeProg
         const std::vector<float> lp = lm.score(ids, std::max<size_t>(k, 1), -1, -1, cancelled);
         double sum = 0;
         for (float v : lp) sum += v;
+        priors[text] = sum;
         return sum;
     };
     std::map<std::string, double> seen;

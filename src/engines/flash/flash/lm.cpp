@@ -20,6 +20,7 @@
 #include <mutex>
 #include <random>
 #include <stdexcept>
+#include <thread>
 
 namespace flash {
 
@@ -1303,7 +1304,9 @@ std::vector<float> Lm::score(const std::vector<int> & ids, size_t from, int firs
     d->reset_all();
     d->draft_stale = d->speculative != nullptr;
     llama_hide_span_set(0, 0, 0, 0, 0.0f, 0);
-    llama_set_output_range(d->context, first, last - first + 1);
+    // each range change re plans llama's buffers, so dont flip it back and forth per call
+    const bool whole = first == 0 && last == d->n_vocab - 1;
+    llama_set_output_range(d->context, whole ? 0 : first, whole ? 0 : last - first + 1);
     out.reserve(ids.size() - from);
     bool ok = true;
     for (size_t start = 0; start < ids.size() && ok; start += d->n_batch) {
@@ -1327,18 +1330,29 @@ std::vector<float> Lm::score(const std::vector<int> & ids, size_t from, int firs
         batch.n_tokens = (int) count;
         ok             = llama_decode(d->context, batch) == 0;
         llama_batch_free(batch);
-        for (size_t k = 0; ok && k < wanted.size(); k++) {
-            const float * row  = llama_get_logits_ith(d->context, (int32_t) wanted[k]);
-            const int     next = ids[start + wanted[k] + 1];
-            float         top  = row[first];
-            for (int id = first + 1; id <= last; id++) top = std::max(top, row[id]);
-            double sum = 0;
-            for (int id = first; id <= last; id++) sum += std::exp((double) row[id] - top);
-            out.push_back(next >= first && next <= last ? (float) ((double) row[next] - top - std::log(sum)) : -1e9f);
-        }
+        if (!ok || wanted.empty()) continue;
+        std::vector<const float *> rows(wanted.size());
+        for (size_t k = 0; k < wanted.size(); k++) rows[k] = llama_get_logits_ith(d->context, (int32_t) wanted[k]);
+        const size_t base = out.size();
+        out.resize(base + wanted.size());
+        auto work = [&](size_t a, size_t b) {
+            for (size_t k = a; k < b; k++) {
+                const float * row  = rows[k];
+                const int     next = ids[start + wanted[k] + 1];
+                float         top  = row[first];
+                for (int id = first + 1; id <= last; id++) top = std::max(top, row[id]);
+                float sum = 0;
+                for (int id = first; id <= last; id++) sum += std::exp(row[id] - top);
+                out[base + k] = next >= first && next <= last ? row[next] - top - std::log(sum) : -1e9f;
+            }
+        };
+        const size_t n = std::clamp<size_t>(wanted.size() / 16, 1, std::max(1u, std::thread::hardware_concurrency()));
+        std::vector<std::thread> pool;
+        for (size_t t = 1; t < n; t++) pool.emplace_back(work, wanted.size() * t / n, wanted.size() * (t + 1) / n);
+        work(0, wanted.size() / n);
+        for (auto & th : pool) th.join();
     }
     llama_memory_clear(llama_get_memory(d->context), true);
-    llama_set_output_range(d->context, 0, 0);
     if (!ok) out.clear();
     return out;
 }
