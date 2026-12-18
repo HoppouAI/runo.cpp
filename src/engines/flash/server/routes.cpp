@@ -819,7 +819,7 @@ void register_routes(runo::Routes & svr, State & st) {
         std::vector<float>       slot;
         const std::vector<float> rows = st.audio.project(latent, &slot);
         std::string              err;
-        const std::vector<int>   codes = st.audiotok.run(rows, slot, meta.value("caption", ""), meta.value("lyrics", ""), &err);
+        const std::vector<int>   codes = st.audiotok.run(rows, slot, meta.value("caption", ""), meta.value("lyrics", ""), &err, std::clamp(meta.value("spread", 0), 0, 500));
         if (codes.empty()) return json_error(res, 500, err.empty() ? "the audio tokenizer failed" : err);
         res.set_content(json{ { "codes", codes }, { "frames", codes.size() } }.dump(), "application/json");
     });

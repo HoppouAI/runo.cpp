@@ -22,12 +22,12 @@ class AudioTok {
     std::string      version() const;  // changes when the lm file does, so callers can drop cached tokens
     std::string      mode() const;     // lora, file or empty
     int              width();
-    // rows and slot come from Audio::project, rows are [frames, width]
-    std::vector<int> run(const std::vector<float> & rows, const std::vector<float> & slot, const std::string & caption, const std::string & lyrics, std::string * err);
+    // rows and slot come from Audio::project, rows are [frames, width], spread > 0 skips tokens already picked in that many frames before
+    std::vector<int> run(const std::vector<float> & rows, const std::vector<float> & slot, const std::string & caption, const std::string & lyrics, std::string * err, int spread = 0);
     std::function<void(size_t bytes, bool keep_lm)> before_load;  // the owner makes room, keep_lm when the main lm is borrowed
 
   private:
-    std::vector<int> run_loaded(const std::vector<float> & rows, const std::vector<float> & slot, const std::string & caption, const std::string & lyrics, std::string * err);
+    std::vector<int> run_loaded(const std::vector<float> & rows, const std::vector<float> & slot, const std::string & caption, const std::string & lyrics, std::string * err, int spread);
     struct Impl;
     std::unique_ptr<Impl> d;
     std::mutex            busy;

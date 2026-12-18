@@ -10,6 +10,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <cmath>
+#include <set>
+#include <unordered_map>
 
 namespace flash {
 
@@ -18,6 +21,7 @@ namespace {
 constexpr int MUSIC_TOKENS = 32768;
 constexpr int WINDOW       = 5000;
 constexpr int STRIDE       = 4000;
+constexpr int SPREAD_CHOICES = 16;
 constexpr int CONTEXT      = 16384;
 constexpr int MAX_TEXT     = 2500;
 // kv for the window plus the decode buffers, about what the 3080 showed
@@ -174,7 +178,7 @@ struct AudioTok::Impl {
         return true;
     }
 
-    // rows [n, n_embd], with outputs it hands every row's best music token to pick
+    // rows [n, n_embd], with outputs it hands every row's music logits to pick
     template <typename Pick> bool decode_rows(const float * rows, const float * slot, int n, int & pos, Pick pick) {
         for (int start = 0; start < n; start += n_batch) {
             const int   count = std::min(n - start, n_batch);
@@ -199,10 +203,7 @@ struct AudioTok::Impl {
             llama_batch_free(batch);
             if (rc != 0) return false;
             if (slot) {
-                for (int i = 0; i < count; i++) {
-                    const float * logits = llama_get_logits_ith(context, i) + first;
-                    pick(start + i, (int) (std::max_element(logits, logits + MUSIC_TOKENS) - logits));
-                }
+                for (int i = 0; i < count; i++) pick(start + i, llama_get_logits_ith(context, i) + first);
             }
         }
         return true;
@@ -257,15 +258,15 @@ int AudioTok::width() {
     return n;
 }
 
-std::vector<int> AudioTok::run(const std::vector<float> & rows, const std::vector<float> & slot, const std::string & caption, const std::string & lyrics, std::string * err) {
+std::vector<int> AudioTok::run(const std::vector<float> & rows, const std::vector<float> & slot, const std::string & caption, const std::string & lyrics, std::string * err, int spread) {
     std::lock_guard<std::mutex> lock(busy);
     // gives the card back to the render that comes right after, a borrowed context never outlives the call
-    std::vector<int> codes = d->load(before_load, err) ? run_loaded(rows, slot, caption, lyrics, err) : std::vector<int>{};
+    std::vector<int> codes = d->load(before_load, err) ? run_loaded(rows, slot, caption, lyrics, err, spread) : std::vector<int>{};
     if (!d->keep || d->borrowed) d->unload();
     return codes;
 }
 
-std::vector<int> AudioTok::run_loaded(const std::vector<float> & rows, const std::vector<float> & slot, const std::string & caption, const std::string & lyrics, std::string * err) {
+std::vector<int> AudioTok::run_loaded(const std::vector<float> & rows, const std::vector<float> & slot, const std::string & caption, const std::string & lyrics, std::string * err, int spread) {
     const auto started = std::chrono::steady_clock::now();
     const int  frames  = (int) (rows.size() / d->n_embd);
     if (frames < 1 || (int) slot.size() != d->n_embd) {
@@ -284,6 +285,10 @@ std::vector<int> AudioTok::run_loaded(const std::vector<float> & rows, const std
     if ((int) ids_a.size() > MAX_TEXT) ids_a = head(false);
     const std::vector<llama_token> ids_b = d->tokenize("<|im_end|>\n<|im_start|>assistant\n\n");
     std::vector<int> codes(frames, 0), score(frames, -1);
+    // flash's own codes almost never come back within 2 s, so each frame keeps runners up for the spread pass
+    const int          keep = spread > 0 ? SPREAD_CHOICES : 1;
+    std::vector<int>   ranked((size_t) frames * keep, 0);
+    std::vector<float> sure(frames, 0.0f);  // log probability of each frame's best token
     std::vector<int> starts;
     for (int s = 0; s < std::max(1, frames - WINDOW); s += STRIDE) starts.push_back(s);
     if (frames > WINDOW) starts.push_back(frames - WINDOW);
@@ -292,14 +297,27 @@ std::vector<int> AudioTok::run_loaded(const std::vector<float> & rows, const std
         const float * part = rows.data() + (size_t) s * d->n_embd;
         llama_memory_clear(llama_get_memory(d->context), true);
         int  pos = 0;
-        bool ok  = d->decode_tokens(ids_a, pos) && d->decode_rows(part, nullptr, n, pos, [](int, int) {}) && d->decode_tokens(ids_b, pos) &&
-                  d->decode_rows(part, slot.data(), n, pos, [&](int j, int code) {
+        bool ok  = d->decode_tokens(ids_a, pos) && d->decode_rows(part, nullptr, n, pos, [](int, const float *) {}) && d->decode_tokens(ids_b, pos) &&
+                  d->decode_rows(part, slot.data(), n, pos, [&](int j, const float * logits) {
                       // each frame comes from the window where it sits furthest from an edge
                       const int edge = std::min(j + 1, n - j);
-                      if (edge > score[s + j]) {
-                          score[s + j] = edge;
-                          codes[s + j] = code;
+                      if (edge <= score[s + j]) return;
+                      score[s + j] = edge;
+                      int * top    = ranked.data() + (size_t) (s + j) * keep;
+                      if (keep == 1) {
+                          top[0] = (int) (std::max_element(logits, logits + MUSIC_TOKENS) - logits);
+                          return;
                       }
+                      int got = 0;
+                      for (int t = 0; t < MUSIC_TOKENS; t++) {
+                          if (got == keep && logits[t] <= logits[top[keep - 1]]) continue;
+                          int k = got < keep ? got++ : keep - 1;
+                          while (k > 0 && logits[top[k - 1]] < logits[t]) top[k] = top[k - 1], k--;
+                          top[k] = t;
+                      }
+                      double sum = 0;
+                      for (int t = 0; t < MUSIC_TOKENS; t++) sum += std::exp((double) (logits[t] - logits[top[0]]));
+                      sure[s + j] = (float) -std::log(sum);
                   });
         if (!ok) {
             if (err) *err = "the audio tokenizer lm failed to decode";
@@ -307,8 +325,28 @@ std::vector<int> AudioTok::run_loaded(const std::vector<float> & rows, const std
         }
     }
     llama_memory_clear(llama_get_memory(d->context), true);
-    fprintf(stderr, "[audiotok] %s, %d frames in %zu windows, %zu prompt tokens, %.1f s\n", d->borrowed ? "lora on the main lm" : "merged file", frames, starts.size(), ids_a.size() + ids_b.size(),
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+    // the surest frames claim their token first, a later frame takes its next best one not claimed nearby
+    std::vector<int> order(frames);
+    for (int f = 0; f < frames; f++) order[f] = f, codes[f] = ranked[(size_t) f * keep];
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return sure[a] > sure[b]; });
+    std::unordered_map<int, std::set<int>> claimed;
+    int                                    moved = 0;
+    for (int f : order) {
+        if (spread <= 0) break;
+        const int * top = ranked.data() + (size_t) f * keep;
+        for (int k = 0; k < keep; k++) {
+            auto & at   = claimed[top[k]];
+            auto   near = at.lower_bound(f - spread);
+            if (near == at.end() || *near > f + spread) {
+                codes[f] = top[k];
+                moved += k > 0;
+                break;
+            }
+        }
+        claimed[codes[f]].insert(f);
+    }
+    fprintf(stderr, "[audiotok] %s, %d frames in %zu windows, %zu prompt tokens, %d moved off a recent token, %.1f s\n", d->borrowed ? "lora on the main lm" : "merged file", frames, starts.size(),
+            ids_a.size() + ids_b.size(), moved, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
     return codes;
 }
 
