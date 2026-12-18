@@ -9,6 +9,7 @@
 #include <cstring>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 
 namespace flash {
@@ -252,28 +253,50 @@ DescribeResult describe(Lm & lm, const DescribeRequest & req, const DescribeProg
     std::vector<Lane> lanes;
     if (lm.guide_lanes() > 0 && req.lean > 1.0) lanes.push_back({ deaf, req.lean, nullptr });
     std::vector<std::string> captions = { tags };
-    for (int k = 0; k < std::max(1, req.captions); k++) {
+    {
+        // every free slot writes one, their steps share a decode
         tick("caption");
-        Recipe r;
-        r.seed        = req.seed + (uint64_t) k * 7919;
-        r.limit       = 512;
-        r.top_k       = 30;
-        r.top_p       = 0.9;
-        r.block_first = first;
-        r.block_last  = last;
-        r.stops       = { think, eos };
-        if (end >= 0 && end != eos) r.stops.push_back(end);
-        std::string text = "<think>\nbpm: " + best.bpm + "\ncaption: " + opening;
-        SampleResult res = lm.sample(r, ask, [&](int, const std::string & piece) {
-            text += piece;
-            return true;
-        }, cancelled, lanes);
-        if (res.end == SampleEnd::Paused) throw Cancelled();
-        try {
-            auto meta = read_plan(text + "</think>");
-            if (meta.count("caption") && !trimmed(meta["caption"]).empty()) captions.push_back(meta["caption"]);
-        } catch (const std::exception & e) {
-            fprintf(stderr, "[describe] caption %d unusable: %s\n", k, e.what());
+        const int                n = std::max(1, req.captions);
+        std::vector<std::string> texts(n);
+        std::vector<char>        paused(n, 0);
+        std::vector<std::string> errors(n);
+        std::vector<std::thread> writers;
+        for (int k = 0; k < n; k++) {
+            writers.emplace_back([&, k] {
+                const int slot = lm.take_slot();
+                try {
+                    Recipe r;
+                    r.seed        = req.seed + (uint64_t) k * 7919;
+                    r.limit       = 512;
+                    r.top_k       = 30;
+                    r.top_p       = 0.9;
+                    r.block_first = first;
+                    r.block_last  = last;
+                    r.stops       = { think, eos };
+                    if (end >= 0 && end != eos) r.stops.push_back(end);
+                    texts[k]         = "<think>\nbpm: " + best.bpm + "\ncaption: " + opening;
+                    SampleResult res = lm.sample(r, ask, [&](int, const std::string & piece) {
+                        texts[k] += piece;
+                        return true;
+                    }, cancelled, lanes, slot);
+                    paused[k] = res.end == SampleEnd::Paused;
+                } catch (const std::exception & e) {
+                    errors[k] = e.what();
+                }
+                lm.give_slot(slot);
+            });
+        }
+        for (auto & w : writers) w.join();
+        if (cancelled && cancelled()) throw Cancelled();
+        for (int k = 0; k < n; k++) {
+            if (paused[k]) throw Cancelled();
+            if (!errors[k].empty()) throw std::runtime_error(errors[k]);
+            try {
+                auto meta = read_plan(texts[k] + "</think>");
+                if (meta.count("caption") && !trimmed(meta["caption"]).empty()) captions.push_back(meta["caption"]);
+            } catch (const std::exception & e) {
+                fprintf(stderr, "[describe] caption %d unusable: %s\n", k, e.what());
+            }
         }
     }
     std::string description;
