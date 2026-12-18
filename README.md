@@ -2,7 +2,7 @@
 
 # runo.cpp
 
-**Every music model Runo uses, in one C++ server.**
+**Every music model [Runo](https://github.com/HoppouAI/Runo) uses, in one C++ server.**
 
 ![License](https://img.shields.io/badge/license-AGPL--3.0-blue) ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white) ![CUDA](https://img.shields.io/badge/CUDA-12%20%7C%2013-76B900?logo=nvidia&logoColor=white) ![Vulkan](https://img.shields.io/badge/Vulkan-AMD%20%7C%20Intel%20%7C%20NVIDIA-AC162C?logo=vulkan&logoColor=white) ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey) ![Built on ggml](https://img.shields.io/badge/built%20on-ggml%20%2B%20llama.cpp-orange)
 
@@ -10,7 +10,7 @@
 
 ACE Music v1 Flash, ACE-Step 1.5 and YuE2 all load into one process, on one port, on one ggml build. No Python at runtime, no stack of separate servers to keep alive, and the engines share your graphics card instead of fighting over it.
 
-This is the engine behind Runo, our music app. Runo's setup grabs a ready made build from this repo's releases, so you only need the source if you want to build it yourself, run it on a server, or talk to it from your own code.
+This is the engine behind [Runo](https://github.com/HoppouAI/Runo), our music app. [Runo's setup](https://github.com/HoppouAI/Runo#run-it) grabs a ready made build from this repo's releases, so you only need the source if you want to build it yourself, run it on a server, or talk to it from your own code.
 
 ## The engines
 
@@ -31,6 +31,7 @@ An engine only starts when you give it models, so you can run just the one you w
 - **One port for everything.** Each engine keeps its own API under a prefix, `/flash/...`, `/ace/...`, `/yue2/...`.
 - **Shared video memory.** Before an engine loads a model it asks the others to free what they are not using. Idle models unload on their own after a while, and you can preload the ones you use most at startup.
 - **Pick a card per engine.** Put YuE2 on one card and ACE on another in the same box.
+- **Split an engine over two cards.** The language models stay on the main card while Flash's renderer, decoder and encoders, or YuE2's decoder, SheetSage2 and audio tokenizer, go to a second one, so nothing has to take turns. [Runo](https://github.com/HoppouAI/Runo#two-graphics-cards) has this as the Second card setting.
 - **Restart one engine at a time** with new options, the others keep running.
 - **Flash songs through YuE2's renderer.** Flash writes the song, YuE2 makes the sound, and it still streams.
 - **Live job status** over a websocket for every engine.
@@ -80,6 +81,8 @@ Options that start with an engine name go to that engine. `--flash-loop-depth 3`
 | `--<engine>-models <dir>` | Starts that engine with the models in the folder |
 | `--<engine>-gpu <n>` | Puts one engine on the n-th card |
 | `--<engine>-device <name>` | Names the device outright, like `CUDA1`, `Vulkan0` or `CPU` |
+| `--flash-helper-gpu <n>`, `--yue2-helper-gpu <n>` | Puts that engine's decoders, encoders and transcriber on the n-th card, the language models stay where they are |
+| `--flash-helper-device <name>`, `--yue2-helper-device <name>` | Same, by device name |
 | `--lyrics-model <gguf>` | Loads the lyrics aligner |
 | `--flash-memory keep\|fit\|low` | Keep both Flash models in memory, take turns when they do not fit, or keep one at a time |
 | `--flash-prewarm`, `--flash-idle-unload <sec>` | Load Flash at startup, unload it after it sits idle |
