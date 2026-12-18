@@ -174,9 +174,13 @@ void JobQueue::stop() {
         if (stop_) return;
         stop_ = true;
     }
+    {
+        // running songs only notice the flag between windows, without it stop waited out the whole song
+        std::lock_guard<std::mutex> lock(jobs_mutex_);
+        for (auto & [id, job] : jobs_) job->cancel.store(true);
+    }
     work_cv_.notify_all();
     if (thread_.joinable()) thread_.join();
-    // jobs already running finish first, they hold references into this queue
     std::unique_lock<std::mutex> lock(work_mutex_);
     work_cv_.wait(lock, [&] { return running_ == 0; });
 }
