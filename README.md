@@ -4,7 +4,7 @@
 
 **Every music model Runo uses, in one C++ server.**
 
-![License](https://img.shields.io/badge/license-MIT%20%2B%20Apache--2.0-blue) ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white) ![CUDA](https://img.shields.io/badge/CUDA-12%20%7C%2013-76B900?logo=nvidia&logoColor=white) ![Vulkan](https://img.shields.io/badge/Vulkan-AMD%20%7C%20Intel%20%7C%20NVIDIA-AC162C?logo=vulkan&logoColor=white) ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey) ![Built on ggml](https://img.shields.io/badge/built%20on-ggml%20%2B%20llama.cpp-orange)
+![License](https://img.shields.io/badge/license-AGPL--3.0-blue) ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white) ![CUDA](https://img.shields.io/badge/CUDA-12%20%7C%2013-76B900?logo=nvidia&logoColor=white) ![Vulkan](https://img.shields.io/badge/Vulkan-AMD%20%7C%20Intel%20%7C%20NVIDIA-AC162C?logo=vulkan&logoColor=white) ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey) ![Built on ggml](https://img.shields.io/badge/built%20on-ggml%20%2B%20llama.cpp-orange)
 
 </div>
 
@@ -143,7 +143,7 @@ The Flash and YuE2 engines started out as our own C++ ports and now live here.
 
 ## License
 
-The code is MIT, except the Flash engine and the parts taken from ACE-Music-V1-Flash, which stay Apache-2.0. See `NOTICE` and the `licenses` folder.
+runo.cpp is licensed under the [GNU Affero General Public License v3.0](LICENSE). You can use it, change it and share it, but if you run a changed version as a service other people use over a network, you have to give those people the full source of your version under the same license. Code taken from other projects keeps its own license (MIT for acestep.cpp, ggml and llama.cpp, Apache-2.0 for the ACE-Music-V1-Flash parts), see `NOTICE` and the `licenses` folder.
 
 Model weights keep their own licenses, so read them before you ship anything:
 
