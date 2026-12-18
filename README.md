@@ -1,73 +1,154 @@
+<div align="center">
+
 # runo.cpp
 
-Every engine Runo uses, in one C++ server. ACE-Step 1.5, YuE2 with the SheetSage2 transcriber and the audio tokenizers, and ACE Music v1 Flash all load into one process on one port, on one ggml build. No Python at runtime and no stack of separate servers to install.
+**Every music model Runo uses, in one C++ server.**
 
-## What is in here
+![License](https://img.shields.io/badge/license-MIT%20%2B%20Apache--2.0-blue) ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white) ![CUDA](https://img.shields.io/badge/CUDA-12%20%7C%2013-76B900?logo=nvidia&logoColor=white) ![Vulkan](https://img.shields.io/badge/Vulkan-AMD%20%7C%20Intel%20%7C%20NVIDIA-AC162C?logo=vulkan&logoColor=white) ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey) ![Built on ggml](https://img.shields.io/badge/built%20on-ggml%20%2B%20llama.cpp-orange)
 
-- `src/engines/ace` is [acestep.cpp](https://github.com/ServeurpersoCom/acestep.cpp) with our changes: text to music, the composer LM, repaint and covers, the VAE, understand and align, and BS-RoFormer stem separation
-- `src/engines/yue2` is [YuE2-3B.cpp](https://github.com/HoppouAI/YuE2-3B.cpp): YuE2 songs, the SheetSage2 and SheetSage2-Refined transcriber, the YuE2 VAE and the audio tokenizers
-- `src/engines/flash` is [ACE-Flash.cpp](https://github.com/HoppouAI/ACE-Flash.cpp): the looped Flash LM on llama.cpp, the DiT, the audio decoder, the spec encoder and the Flash audio tokenizer
-- `src/server` is the front server that puts them all on one port, plus the lyrics aligner that places each lyric line on a song
-- `third_party/llama.cpp` is llama.cpp at ed2153e with the Flash loop patch, our Volta fixes and the reference hide hook already applied, plus the changes from our ggml fork moved on top (the Volta flash attention kernel, the Volta q8 matvec, ssm_conv kernel sizes 7 and 31, tiled conv1d im2col and col2im on CUDA, the fused snake on the CPU)
+</div>
 
-The engine code is kept as close to the old repos as possible. ACE is built inside `namespace ace` through small wrapper files in `src/engines/ace/wrap`, so its names never meet the Flash copies of the same headers.
+ACE Music v1 Flash, ACE-Step 1.5 and YuE2 all load into one process, on one port, on one ggml build. No Python at runtime, no stack of separate servers to keep alive, and the engines share your graphics card instead of fighting over it.
+
+This is the engine behind Runo, our music app. Runo's setup grabs a ready made build from this repo's releases, so you only need the source if you want to build it yourself, run it on a server, or talk to it from your own code.
+
+## The engines
+
+| Engine | What it does | Video memory |
+|---|---|---|
+| **ACE Music v1 Flash** | Plans the whole song, writes a score, then writes the music tokens and renders them. Covers, remix, extend, describe a song from its audio, LoRAs on the composer, an optional hiss filter. | about 9 GB at 4 bit, 10 GB at 8 bit, 12 GB at 16 bit |
+| **ACE-Step 1.5** | Text to music, the composer LM, repaint and covers, understand and align, and BS-RoFormer stem separation. | 6 GB and up |
+| **YuE2** | Writes a lead sheet and sings it. Comes with the SheetSage2 and SheetSage2-Refined transcribers, the YuE2 VAE and the audio tokenizers. | 8 GB for 3B, 10 GB or more for FTW 4.6B |
+| **Lyrics aligner** | Places each lyric line on a finished song, so lyrics can follow along while it plays. | small, fits next to the others |
+
+An engine only starts when you give it models, so you can run just the one you want.
+
+> [!TIP]
+> On a 12 GB card, have Flash render its songs through YuE2 (send `"renderer": "yue2"` to `/flash/synth`). Flash's own renderer does not fit next to its composer there, so songs only play once they are fully written. YuE2's renderer fits and streams while Flash writes.
+
+## What the server adds
+
+- **One port for everything.** Each engine keeps its own API under a prefix, `/flash/...`, `/ace/...`, `/yue2/...`.
+- **Shared video memory.** Before an engine loads a model it asks the others to free what they are not using. Idle models unload on their own after a while, and you can preload the ones you use most at startup.
+- **Pick a card per engine.** Put YuE2 on one card and ACE on another in the same box.
+- **Restart one engine at a time** with new options, the others keep running.
+- **Flash songs through YuE2's renderer.** Flash writes the song, YuE2 makes the sound, and it still streams.
+- **Live job status** over a websocket for every engine.
+- **Older cards work.** Volta (V100) has its own flash attention and q8 kernels, build with CUDA 12.x for those.
+
+## Hardware
+
+| Backend | Cards | Notes |
+|---|---|---|
+| CUDA 12.x | NVIDIA Volta (V100) and newer | Use this one for Volta, CUDA 13 dropped it |
+| CUDA 13 | NVIDIA Turing and newer | |
+| Vulkan | AMD, Intel and NVIDIA | Works on most modern cards |
+| CPU | anything | Works, but a song takes minutes instead of seconds |
 
 ## Build
 
-Needs CMake, Ninja and a C++17 compiler. CUDA 12.x if you want Volta cards like the V100, CUDA 13 dropped them. The Vulkan SDK for Vulkan.
+You need CMake, Ninja and a C++17 compiler, plus CUDA or the Vulkan SDK for your backend.
 
 ```sh
 cmake -S . -B build -G Ninja -DGGML_CUDA=ON
 cmake --build build --target runo-server
 ```
 
-`-DGGML_VULKAN=ON` for Vulkan, both can be on at once. On Windows `scripts\build-cuda.cmd` and `scripts\build-vulkan.cmd` set up the compiler first. Pass `70` as the archs for a V100 only build, it saves a lot of compile time.
+| Option | What it does |
+|---|---|
+| `-DGGML_CUDA=ON` | NVIDIA build |
+| `-DGGML_VULKAN=ON` | Vulkan build, can be on together with CUDA |
+| `-DCMAKE_CUDA_ARCHITECTURES=70` | V100 only build, compiles a lot faster |
+
+The server lands in `build/bin/runo-server`. On Windows, `scripts\build-cuda.cmd` and `scripts\build-vulkan.cmd` set up the compiler and build into `build-cuda` or `build-vulkan` in one go, and `scripts\build-cuda.cmd build-cuda 70` makes a V100 only build. On Linux there is `scripts/build-cuda.sh`.
 
 ## Run
 
 ```sh
 runo-server --port 8085 --backend auto \
+  --flash-models models/flash --flash-loras models/flash-loras \
   --ace-models models/ace --ace-adapters models/adapters \
-  --yue2-models models/yue2 \
-  --flash-models models/flash --flash-loras models/flash-loras
+  --yue2-models models/yue2
 ```
 
-Any option that starts with an engine name goes to that engine the way its old server took it, so `--yue2-kv-type q8_0` is the old `--kv-type q8_0` and `--flash-loop-depth 3` is the old `--loop-depth 3`. An engine starts when you give it models.
+Options that start with an engine name go to that engine. `--flash-loop-depth 3` reaches Flash as `--loop-depth 3`, `--yue2-kv-type q8_0` reaches YuE2 as `--kv-type q8_0`.
 
-- `--backend auto|cuda|vulkan|metal|cpu` picks the device family for every engine
-- `--<engine>-gpu <n>` puts one engine on the n-th card, for example YuE2 on a V100 and ACE on a 3060 in the same box
-- `--<engine>-device <name>` names the device outright (CUDA1, Vulkan0, CPU)
+| Option | What it does |
+|---|---|
+| `--host`, `--port` | Where the server listens, default `127.0.0.1:8085` |
+| `--backend auto\|cuda\|vulkan\|cpu` | Device family for every engine |
+| `--<engine>-models <dir>` | Starts that engine with the models in the folder |
+| `--<engine>-gpu <n>` | Puts one engine on the n-th card |
+| `--<engine>-device <name>` | Names the device outright, like `CUDA1`, `Vulkan0` or `CPU` |
+| `--lyrics-model <gguf>` | Loads the lyrics aligner |
+| `--flash-memory keep\|fit\|low` | Keep both Flash models in memory, take turns when they do not fit, or keep one at a time |
+| `--flash-prewarm`, `--flash-idle-unload <sec>` | Load Flash at startup, unload it after it sits idle |
 
 ## API
 
-The old engine APIs are unchanged under a prefix: `/ace/synth`, `/ace/job`, `/yue2/transcribe`, `/flash/encode` and so on. On top of that:
+The server routes:
 
-- `GET /health`
-- `GET /engines` lists every engine with its state, device and options, plus the devices and their free memory
-- `POST /engines/<name>/start`, `/stop` and `/restart`, with an optional json body `{"args": [...]}` to change the engine's options, so one engine can restart without touching the others
-- `GET /logs` streams the log of the whole server, `/<engine>/logs` works too
-- `POST /lyrics/align` takes a song as raw f32 mono 16 kHz pcm plus its lyric lines and returns where each line starts and ends. Point it at the model with `--lyrics-model <gguf>` or `POST /lyrics/model`, `scripts/convert_lyrics_ctc.py` makes the gguf
+| Route | What it does |
+|---|---|
+| `GET /health` | Is the server up |
+| `GET /engines` | Every engine with its state, device and options, plus each card and its free memory |
+| `POST /engines/<name>/start`, `stop`, `restart` | Control one engine, an optional `{"args": [...]}` body changes its options |
+| `POST /memory/free` | Unload everything idle on every engine |
+| `GET /logs`, `GET /<engine>/logs` | Stream the log of the whole server or one engine |
+| `WS /jobs/ws?engine=flash&id=a,b` | Status of the given jobs about 4 times a second until they end |
+| `POST /lyrics/align` | Takes raw f32 mono 16 kHz audio and the lyric lines, returns where each line starts and ends |
 
-While an engine loads, its routes answer 503 with the state, so a client can poll `/<engine>/health` the way it waited for the old servers to come up.
+Each engine's own routes sit under its prefix:
+
+| Prefix | Routes |
+|---|---|
+| `/flash` | `synth`, `job`, `describe`, `tokenize`, `encode`, `score`, `dehiss`, `props`, `unload` |
+| `/ace` | `synth`, `job`, `lm`, `understand`, `align`, `separate`, `vae`, `props` |
+| `/yue2` | `synth`, `job`, `lm`, `transcribe`, `tokenize`, `vae`, `props` |
+
+Jobs work the same way everywhere: post to `synth`, get an id back, then poll `job?id=` or watch the websocket. While an engine is still loading its routes answer 503 with its state, so you can poll `/<engine>/health` until it is ready.
+
+## Converting models
+
+The `scripts` folder turns the original checkpoints into the gguf files the server loads:
+
+| Script | Makes |
+|---|---|
+| `convert_lyrics_ctc.py` | The lyrics aligner |
+| `convert_ms2_encoder.py` | The MS2 latent encoder Flash uses to hear real songs |
+| `convert_hissyfilter.py` | Flash's optional hiss filter |
 
 ## Credits
 
 runo.cpp only exists because of these projects:
 
-- [ggml](https://github.com/ggml-org/ggml) and [llama.cpp](https://github.com/ggml-org/llama.cpp) by Georgi Gerganov and the ggml authors (MIT)
-- [acestep.cpp](https://github.com/ServeurpersoCom/acestep.cpp) by ServeurpersoCom and its contributors (MIT), the base of the ACE engine, the job API every engine here speaks, the mp3 encoder and the fused snake and col2im ops
-- [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) by ACE Studio and StepFun, the model the ACE engine runs
-- [ACE-Music-V1-Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash) by TimeDomain (Apache-2.0), the Flash DiT, decoder and LM sampler code and the llama.cpp loop patch
-- [YuE2](https://huggingface.co/m-a-p/YuE2-3B) and [SheetSage2](https://huggingface.co/m-a-p/SheetSage2) by the [Multimodal Art Projection](https://huggingface.co/m-a-p) team, and the original [SheetSage](https://github.com/chrisdonahue/sheetsage) by Chris Donahue
-- [SheetSage2-Refined](https://huggingface.co/anime-song/SheetSage2-Refined) by anime-song (MIT code)
-- [Yue2-WannabeTokenizer](https://huggingface.co/ManyOtherFunctions/Yue2-WannabeTokenizer) by ManyOtherFunctions, the audio to YuE2 token head
-- [ACE-Music-V1-Flash-utils](https://huggingface.co/romananderson/ACE-Music-V1-Flash-utils) by romananderson (Apache-2.0), the AceSpecEncoderV2 that turns real audio into Flash latents
-- [ACE-Music-v1-Flash-MS2-Latent-Encoder](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-MS2-Latent-Encoder) by mcnameface (Apache-2.0 code, weights under the ACE Music v1 Flash Community License), the MS2 encoder Flash prefers over AceSpecEncoderV2
-- [ACE-Music-v1-Flash-hissyfilter](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-hissyfilter) by mcnameface (Apache-2.0 code, weights under the ACE Music v1 Flash Community License), the optional hiss filter on finished Flash songs
-- [w2v-bert-2.0-music-lyrics-ctc](https://huggingface.co/mrfakename/w2v-bert-2.0-music-lyrics-ctc) by mrfakename (MIT), fine-tuned from [w2v-bert-2.0](https://huggingface.co/facebook/w2v-bert-2.0) by Meta, the lyrics aligner
-- [BS-RoFormer](https://github.com/lucidrains/BS-RoFormer) by Phil Wang and the UVR and MSST communities for the separation checkpoints
-- [cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [yyjson](https://github.com/ibireme/yyjson), [minimp3](https://github.com/lieff/minimp3) and [dr_libs](https://github.com/mackron/dr_libs)
+| Project | By | License | Used for |
+|---|---|---|---|
+| [ggml](https://github.com/ggml-org/ggml), [llama.cpp](https://github.com/ggml-org/llama.cpp) | Georgi Gerganov and the ggml authors | MIT | Everything runs on them |
+| [acestep.cpp](https://github.com/ServeurpersoCom/acestep.cpp) | ServeurpersoCom and contributors | MIT | Base of the ACE engine, the job API every engine speaks, the mp3 encoder, the fused snake and col2im ops |
+| [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) | ACE Studio and StepFun | see repo | The model the ACE engine runs |
+| [ACE-Music-V1-Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash) | TimeDomain | Apache-2.0 code | The Flash DiT, decoder and LM sampler code, and the llama.cpp loop patch our Flash engine is ported from |
+| [YuE2](https://huggingface.co/m-a-p/YuE2-3B), [SheetSage2](https://huggingface.co/m-a-p/SheetSage2) | [Multimodal Art Projection](https://huggingface.co/m-a-p) | Non commercial | The models our YuE2 engine runs |
+| [SheetSage](https://github.com/chrisdonahue/sheetsage) | Chris Donahue | see repo | The original transcriber |
+| [SheetSage2-Refined](https://huggingface.co/anime-song/SheetSage2-Refined) | anime-song | MIT code | The default transcriber |
+| [Yue2-WannabeTokenizer](https://huggingface.co/ManyOtherFunctions/Yue2-WannabeTokenizer) | ManyOtherFunctions | see repo | Audio to YuE2 tokens |
+| [ACE-Music-V1-Flash-utils](https://huggingface.co/romananderson/ACE-Music-V1-Flash-utils) | romananderson | Apache-2.0 | AceSpecEncoderV2, real audio to Flash latents |
+| [MS2 Latent Encoder](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-MS2-Latent-Encoder) | mcnameface | Apache-2.0 code, Flash license weights | The encoder Flash prefers |
+| [Hissyfilter](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-hissyfilter) | mcnameface | Apache-2.0 code, Flash license weights | The optional hiss filter |
+| [w2v-bert-2.0-music-lyrics-ctc](https://huggingface.co/mrfakename/w2v-bert-2.0-music-lyrics-ctc) | mrfakename, from Meta's [w2v-bert-2.0](https://huggingface.co/facebook/w2v-bert-2.0) | MIT | The lyrics aligner |
+| [BS-RoFormer](https://github.com/lucidrains/BS-RoFormer) | Phil Wang, the UVR and MSST communities | MIT | Stem separation and its checkpoints |
+| [cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [yyjson](https://github.com/ibireme/yyjson), [minimp3](https://github.com/lieff/minimp3), [dr_libs](https://github.com/mackron/dr_libs) | their authors | MIT and similar | The server, json, mp3 and wav handling |
+
+The Flash and YuE2 engines started out as our own C++ ports and now live here.
 
 ## License
 
-The code is MIT, except the Flash engine and the parts taken from ACE-Music-V1-Flash, which stay Apache-2.0, see `NOTICE` and `licenses/`. Model weights keep their own licenses. ACE Music v1 Flash is under the ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved: anything you put in front of other people has to show "ACE Music" linked to https://acemusic.ai, and a hosted service whose main purpose is music generation needs a separate license from them. YuE2, SheetSage2 and the YuE2 fine tunes are non commercial (CC BY-NC 4.0 or similar). Read each license before you ship anything.
+The code is MIT, except the Flash engine and the parts taken from ACE-Music-V1-Flash, which stay Apache-2.0. See `NOTICE` and the `licenses` folder.
+
+Model weights keep their own licenses, so read them before you ship anything:
+
+| Model | License |
+|---|---|
+| ACE Music v1 Flash | ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved. Anything you put in front of people has to show "ACE Music" linked to https://acemusic.ai, and a hosted service whose main purpose is music generation needs a separate license from them. |
+| YuE2, SheetSage2 and the YuE2 fine-tunes | Non commercial (CC BY-NC 4.0 or similar) |
+| Everything else | See the credits table above |
