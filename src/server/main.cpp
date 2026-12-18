@@ -230,7 +230,12 @@ std::string default_device(const std::string & backend, int index) {
             if (seen++ == index) return name;
         }
     }
-    return backend == "auto" ? "CPU" : "";
+    if (backend == "auto") return "CPU";
+    // the release is vulkan only, so a cuda pick from older settings lands on the same card through vulkan
+    const std::string any = default_device("auto", index);
+    if (any == "CPU") return "";
+    fprintf(stderr, "[runo] this build has no %s, using %s\n", backend.c_str(), any.c_str());
+    return any;
 }
 
 void set_env(const char * name, const std::string & value) {

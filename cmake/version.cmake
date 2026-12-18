@@ -26,6 +26,17 @@ if(NOT DATE_RESULT EQUAL 0)
     set(GIT_DATE "unknown")
 endif()
 
+# source archives have no .git, a SOURCE_REV file holds "hash date" instead
+if(GIT_HASH STREQUAL "unknown" AND EXISTS "${SRC_DIR}/SOURCE_REV")
+    file(STRINGS "${SRC_DIR}/SOURCE_REV" REV LIMIT_COUNT 1)
+    string(REPLACE " " ";" REV "${REV}")
+    list(LENGTH REV REV_N)
+    list(GET REV 0 GIT_HASH)
+    if(REV_N GREATER 1)
+        list(GET REV 1 GIT_DATE)
+    endif()
+endif()
+
 set(CONTENT "#pragma once\n#define RUNO_VERSION \"${GIT_HASH} (${GIT_DATE})\"\n#define ACE_VERSION RUNO_VERSION\n")
 
 if(EXISTS "${OUTPUT}")
