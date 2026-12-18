@@ -820,9 +820,36 @@ void register_routes(runo::Routes & svr, State & st) {
         // never beside a render, it may borrow the lm or unload the dit to fit
         std::unique_lock<std::shared_mutex> all(st.mem.job);
         st.mem.last_used = now_seconds();
+        std::string err;
+        // "clips": [{"frames": n, "lyrics": "..."}] splits the latent into pieces read on one tokenizer load, codes come back joined
+        if (meta.contains("clips") && meta["clips"].is_array() && !meta["clips"].empty()) {
+            const size_t                  total = latent.size() / LATENT_DIM;
+            std::vector<AudioTok::Clip>   clips;
+            size_t                        at = 0;
+            for (const auto & c : meta["clips"]) {
+                const size_t n = c.value("frames", (size_t) 0);
+                if (!n || at + n > total) return json_error(res, 400, "the clip frames do not add up to the latent");
+                std::vector<float> part(latent.begin() + at * LATENT_DIM, latent.begin() + (at + n) * LATENT_DIM);
+                AudioTok::Clip     clip;
+                clip.rows   = st.audio.project(part, &clip.slot);
+                clip.lyrics = c.value("lyrics", meta.value("lyrics", ""));
+                clips.push_back(std::move(clip));
+                at += n;
+            }
+            if (at != total) return json_error(res, 400, "the clip frames do not add up to the latent");
+            const auto pieces = st.audiotok.run_clips(clips, meta.value("caption", ""), &err, std::clamp(meta.value("spread", 0), 0, 500));
+            if (pieces.empty()) return json_error(res, 500, err.empty() ? "the audio tokenizer failed" : err);
+            std::vector<int> codes;
+            json             sizes = json::array();
+            for (const auto & p : pieces) {
+                codes.insert(codes.end(), p.begin(), p.end());
+                sizes.push_back(p.size());
+            }
+            res.set_content(json{ { "codes", codes }, { "frames", codes.size() }, { "clips", sizes } }.dump(), "application/json");
+            return;
+        }
         std::vector<float>       slot;
         const std::vector<float> rows = st.audio.project(latent, &slot);
-        std::string              err;
         const std::vector<int>   codes = st.audiotok.run(rows, slot, meta.value("caption", ""), meta.value("lyrics", ""), &err, std::clamp(meta.value("spread", 0), 0, 500));
         if (codes.empty()) return json_error(res, 500, err.empty() ? "the audio tokenizer failed" : err);
         res.set_content(json{ { "codes", codes }, { "frames", codes.size() } }.dump(), "application/json");

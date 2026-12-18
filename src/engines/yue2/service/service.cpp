@@ -139,6 +139,15 @@ void Service::unload_all() {
     sliders_.clear();
 }
 
+void Service::drop_helpers() {
+    if (opt_.keep_loaded || (!tokenizer_ && !transcriber_)) return;
+    LOG_INFO("helper job done, unloading%s%s", tokenizer_ ? " the audio tokenizer" : "", transcriber_ ? (tokenizer_ ? " and sheetsage2" : " sheetsage2") : "");
+    tokenizer_.reset();
+    tokenizer_name_.clear();
+    transcriber_.reset();
+    sheetsage_.reset();
+}
+
 void Service::release_scratch() {
     if (pipeline_) pipeline_->release();
     HelperScope side;

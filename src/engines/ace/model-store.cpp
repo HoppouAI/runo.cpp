@@ -81,7 +81,10 @@ struct GpuEntry {
     const char * label;
     uint64_t     last_used;
     std::chrono::steady_clock::time_point idle_since;
+    bool         helper = false;
 };
+
+static thread_local bool t_helper_job = false;
 
 // Reverse lookup: handle pointer -> key, so store_release can find the
 // entry from just the pointer without the caller carrying the key around.
@@ -95,6 +98,10 @@ struct CpuEntry {
 };
 
 }  // namespace
+
+void store_helper_job(bool on) {
+    t_helper_job = on;
+}
 
 struct ModelStore {
     EvictPolicy policy;
@@ -293,6 +300,7 @@ static T * install_entry(ModelStore *     s,
     e.label      = label;
     e.last_used  = ++s->tick;
     e.idle_since = std::chrono::steady_clock::now();
+    e.helper     = t_helper_job;
     s->gpu.emplace(k, e);
     s->known_bytes[k] = bytes;
     s->handle_to_key.emplace(obj, k);
@@ -306,6 +314,7 @@ template <typename T> static T * cache_hit(ModelStore * s, const ModelKey & k) {
     }
     it->second.refcount++;
     it->second.last_used = ++s->tick;
+    if (!t_helper_job) it->second.helper = false;
     return static_cast<T *>(it->second.ptr);
 }
 
@@ -894,6 +903,31 @@ int store_release_idle(ModelStore * s) {
     }
     std::unique_lock<std::mutex> lock(s->mtx, std::try_to_lock);
     return lock.owns_lock() ? unload_idle_locked(s, 0.001) : 0;
+}
+
+int store_drop_helpers(ModelStore * s) {
+    if (!s || s->policy == EVICT_NEVER) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(s->mtx);
+    int    n     = 0;
+    size_t freed = 0;
+    for (auto it = s->gpu.begin(); it != s->gpu.end();) {
+        GpuEntry & e = it->second;
+        if (!e.helper || e.refcount > 0) {
+            ++it;
+            continue;
+        }
+        n++;
+        freed += e.bytes;
+        s->handle_to_key.erase(e.ptr);
+        e.deleter(e.ptr);
+        it = s->gpu.erase(it);
+    }
+    if (n > 0) {
+        fprintf(stderr, "[Store] Helper job done: %d module%s, %.1f MB freed\n", n, n == 1 ? "" : "s", (double) freed / (1024.0 * 1024.0));
+    }
+    return n;
 }
 
 bool store_busy(ModelStore * s) {

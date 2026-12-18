@@ -556,6 +556,11 @@ void add_routes(httplib::Server & svr) {
             if (body.value("text", false)) r["text"] = greedy(*g_model, e);
             fprintf(stderr, "[lyrics] aligned %zu lines on %.0f s of audio in %.2f s\n", lines.size(), (double) pcm.size() / kRate, took);
             reply(res, 200, r);
+            if (!body.value("keep", false)) {
+                unload(g_model);
+                g_model = nullptr;
+                fprintf(stderr, "[lyrics] helper job done, unloaded the lyrics model\n");
+            }
         } catch (const std::exception & ex) {
             reply(res, 500, { { "error", ex.what() } });
         }

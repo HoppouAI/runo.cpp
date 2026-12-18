@@ -209,6 +209,7 @@ void handle_transcribe(ServerState & st, const httplib::Request & req, httplib::
         auto progress = [&jb](const sheetsage::Progress & p) { jb.set_progress(p.stage, p.tokens ? p.tokens : p.window, p.windows); };
         if (!st.service.transcribe(audio, tr.options, progress, [&jb]() { return jb.cancel.load(); }, result, &e)) return jb.fail(e);
         sheetsage::ExportResult exported = sheetsage::export_transcription(result, st.service.transcriber_vocab(), tr.options.melody_only);
+        st.service.drop_helpers();
         jb.finish(transcription_json(result, exported).dump(), "application/json");
     });
     job_created(res, *job);
@@ -234,6 +235,7 @@ void handle_tokenize(ServerState & st, const httplib::Request & req, httplib::Re
         if (!st.service.tokenize(audio, model, progress, [&jb]() { return jb.cancel.load(); }, codes, &frame_hz, &e)) return jb.fail(e);
         json out = { { "codes", codes },          { "frame_hz", frame_hz }, { "frames", codes.size() },
                      { "seconds", audio.seconds() }, { "model", st.service.tokenizer_name() } };
+        st.service.drop_helpers();
         jb.finish(out.dump(), "application/json");
     });
     job_created(res, *job);

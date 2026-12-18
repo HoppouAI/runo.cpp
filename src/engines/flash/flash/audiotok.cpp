@@ -266,6 +266,22 @@ std::vector<int> AudioTok::run(const std::vector<float> & rows, const std::vecto
     return codes;
 }
 
+std::vector<std::vector<int>> AudioTok::run_clips(const std::vector<Clip> & clips, const std::string & caption, std::string * err, int spread) {
+    std::lock_guard<std::mutex>   lock(busy);
+    std::vector<std::vector<int>> out;
+    if (d->load(before_load, err)) {
+        for (const Clip & c : clips) {
+            out.push_back(run_loaded(c.rows, c.slot, caption, c.lyrics, err, spread));
+            if (out.back().empty()) {
+                out.clear();
+                break;
+            }
+        }
+    }
+    if (!d->keep || d->borrowed) d->unload();
+    return out;
+}
+
 std::vector<int> AudioTok::run_loaded(const std::vector<float> & rows, const std::vector<float> & slot, const std::string & caption, const std::string & lyrics, std::string * err, int spread) {
     const auto started = std::chrono::steady_clock::now();
     const int  frames  = (int) (rows.size() / d->n_embd);

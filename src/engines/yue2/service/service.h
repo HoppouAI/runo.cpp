@@ -76,6 +76,9 @@ class Service {
     bool vae_decode(const std::vector<float> & latents, const std::function<bool()> & cancelled, const std::function<void(int, int)> & progress,
                     Audio & out, std::string * err);
 
+    // the tokenizer and sheetsage only help prepare a song, they leave once the job is done unless everything is kept
+    void drop_helpers();
+
     const ServiceOptions & options() const { return opt_; }
     std::shared_mutex &    work_mutex() { return work_; }
     uint64_t               uses() const { return uses_.load(); }  // goes up with every job, the idle unloader watches it

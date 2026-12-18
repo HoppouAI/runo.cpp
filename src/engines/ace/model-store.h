@@ -149,6 +149,19 @@ bool   store_busy(ModelStore * s);
 // drops every gpu module even if a failed job still counts as holding it
 void   store_unload_all(ModelStore * s);
 
+// modules first loaded inside a helper job (understand, encode, split, align) go again when it ends, songs keep theirs
+void store_helper_job(bool on);
+int  store_drop_helpers(ModelStore * s);
+
+struct HelperJob {
+    ModelStore * store;
+    explicit HelperJob(ModelStore * s) : store(s) { store_helper_job(true); }
+    ~HelperJob() {
+        store_helper_job(false);
+        store_drop_helpers(store);
+    }
+};
+
 // RAII helper. Builds on top of store_release, nothing else.
 struct ModelHandle {
     ModelStore * store;

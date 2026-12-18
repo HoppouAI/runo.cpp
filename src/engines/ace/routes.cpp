@@ -1267,6 +1267,7 @@ static void understand_worker(std::shared_ptr<Job> job,
                               int                  src_len,
                               std::vector<float>   src_latents,
                               int                  src_T_latent) {
+    HelperJob             helper(g_store);
     const auto            reg_hold = registry_get();
     const ModelRegistry & reg      = *reg_hold;
     if (job->cancel.load()) {
@@ -1437,6 +1438,7 @@ static void handle_understand(const httplib::Request & req, httplib::Response & 
 
 // align worker: lyric timestamps and lyric scores for a finished latent, json result
 static void align_worker(std::shared_ptr<Job> job, AceRequest ace_req, std::vector<float> latents, int T_latent) {
+    HelperJob             helper(g_store);
     const auto            reg_hold = registry_get();
     const ModelRegistry & reg      = *reg_hold;
     if (job->cancel.load()) {
@@ -1551,6 +1553,7 @@ static void decode_worker(std::shared_ptr<Job> job,
                           bool                 output_wav,
                           WavFormat            wav_fmt,
                           int                  peak_clip) {
+    HelperJob             helper(g_store);
     const auto            reg_hold = registry_get();
     const ModelRegistry & reg      = *reg_hold;
     if (job->cancel.load()) {
@@ -1627,6 +1630,7 @@ static void decode_worker(std::shared_ptr<Job> job,
 // decode_worker, minus the audio codec at the output: the body is raw
 // latent bytes the client caches alongside its source card.
 static void encode_worker(std::shared_ptr<Job> job, AceRequest ace_req, float * src_interleaved, int src_len) {
+    HelperJob             helper(g_store);
     const auto            reg_hold = registry_get();
     const ModelRegistry & reg      = *reg_hold;
     struct buf_guard {
@@ -1867,6 +1871,7 @@ static void separate_worker(std::shared_ptr<Job>   job,
                             std::vector<SepOutput> outputs,
                             int                    overlap,
                             float                  min_peak) {
+    HelperJob             helper(g_store);
     const auto            reg_hold = registry_get();
     const ModelRegistry & reg      = *reg_hold;
     auto fail = [&](const char * why) {
