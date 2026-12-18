@@ -46,6 +46,17 @@ An engine only starts when you give it models, so you can run just the one you w
 | Vulkan | AMD, Intel and NVIDIA | Works on most modern cards |
 | CPU | anything | Works, but a song takes minutes instead of seconds |
 
+## Download
+
+The [releases](https://github.com/HoppouAI/runo.cpp/releases) have ready made Vulkan builds, the same ones Runo's setup grabs.
+
+| File | For |
+|---|---|
+| `runo-server-windows-vulkan.zip` | Windows 10 and 11, x64 |
+| `runo-server-linux-vulkan.tar.gz` | Linux x64 with glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35 and up) |
+
+Both need a GPU driver with Vulkan support and a CPU with AVX2. We only ship Vulkan because building CUDA for every card generation takes ages. If you want CUDA, build it yourself with the steps below.
+
 ## Build
 
 You need CMake, Ninja and a C++17 compiler, plus CUDA or the Vulkan SDK for your backend.
@@ -61,7 +72,7 @@ cmake --build build --target runo-server
 | `-DGGML_VULKAN=ON` | Vulkan build, can be on together with CUDA |
 | `-DCMAKE_CUDA_ARCHITECTURES=70` | V100 only build, compiles a lot faster |
 
-The server lands in `build/bin/runo-server`. On Windows, `scripts\build-cuda.cmd` and `scripts\build-vulkan.cmd` set up the compiler and build into `build-cuda` or `build-vulkan` in one go, and `scripts\build-cuda.cmd build-cuda 70` makes a V100 only build. On Linux there is `scripts/build-cuda.sh`.
+The server lands in `build/bin/runo-server`. On Windows, `scripts\build-cuda.cmd` and `scripts\build-vulkan.cmd` set up the compiler and build into `build-cuda` or `build-vulkan` in one go, and `scripts\build-cuda.cmd build-cuda 70` makes a V100 only build. On Linux there are `scripts/build-cuda.sh` and `scripts/build-vulkan.sh`.
 
 ## Run
 
