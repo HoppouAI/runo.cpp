@@ -1206,6 +1206,120 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
     return result;
 }
 
+SongResult Engine::render_feed(const SongRequest & req, const SongCallbacks & cb) {
+    auto cancelled = [&] { return cb.cancelled && cb.cancelled(); };
+    auto progress  = [&](const char * stage, int done, int total) {
+        if (cb.progress) cb.progress(stage, done, total);
+    };
+    if (!req.feed) throw std::runtime_error("render_feed needs a token feed");
+    const size_t close = req.plan.find("</think>");
+    if (close == std::string::npos) throw std::runtime_error("plan must be the finished plan of the song the tokens come from");
+    SongResult result;
+    result.plan             = req.plan.substr(0, close + 8);
+    result.metadata         = parse_plan(result.plan);
+    result.duration_seconds = plan_duration(result.metadata);
+    const std::string caption = req.keep_caption ? one_line(req.caption) : result.metadata.count("caption") ? result.metadata["caption"] : trim(req.caption);
+    auto              texts   = format_condition(caption, trim(req.lyrics), result.duration_seconds, result.metadata, &result.language);
+    std::vector<int>  prompt_ids = lm_.tokenize(texts.first), lyric_ids = lm_.tokenize(texts.second);
+    if (prompt_ids.size() > 512) prompt_ids.resize(512);
+    if (lyric_ids.size() > 2048) lyric_ids.resize(2048);
+    result.caption_used = caption;
+
+    // the next window redoes the last redo frames and the decoder needs about 16 frames of edge, so less hold would click
+    const int first = std::clamp(req.stream_first, 25, WIN_CONTEXT + WIN_HOP);
+    const int hop   = std::clamp(req.stream_hop, 25, WIN_HOP);
+    const int hold  = std::clamp(req.stream_hold, req.redo + 16, WIN_CONTEXT);
+    const int limit = (int) (MAX_DURATION * MUSIC_RATE);
+
+    std::vector<int> music;
+    bool             ended = false;
+    auto want = [&](int target) {
+        while (!ended && (int) music.size() < target) {
+            if (cancelled()) throw Cancelled();
+            std::vector<int> more;
+            if (!req.feed(more)) ended = true;
+            for (int t : more) {
+                if ((int) music.size() >= limit) break;
+                music.push_back(std::clamp(t, 0, MUSIC_VOCAB - 1));
+            }
+            if ((int) music.size() >= limit) ended = true;
+        }
+    };
+
+    const auto         began = std::chrono::steady_clock::now();
+    auto               since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count(); };
+    std::vector<float> latent, pending, pcm_out;
+    int64_t            committed   = 0;
+    int                windows     = 0;
+    double             first_audio = -1, waited = 0, worked = 0;
+    auto publish = [&](const float * data, size_t frames) {
+        if (!frames) return;
+        if (first_audio < 0) first_audio = since();
+        pcm_out.insert(pcm_out.end(), data, data + frames * 2);
+        if (cb.audio) cb.audio(data, frames);
+    };
+    progress("render", 0, 0);
+    for (;;) {
+        const int previous = (int) (latent.size() / LATENT_DIM);
+        const int overlap  = std::min(previous, WIN_CONTEXT);
+        const int target   = previous ? previous + hop : first;
+        const double asked = since();
+        want(target);
+        waited += since() - asked;
+        const int available = (int) music.size();
+        if (available <= previous) break;
+        const int  end   = std::min(available, target);
+        const bool final = ended && end == available;
+        const int  start = previous - overlap;
+        DitJob     job;
+        job.vocal_tokens = req.vocal_tokens;
+        job.vocal_scale  = req.vocal_scale;
+        job.music_tokens.assign(music.begin() + start, music.begin() + end);
+        job.prompt_ids = prompt_ids;
+        job.lyric_ids  = lyric_ids;
+        job.reference.assign(latent.begin() + (size_t) start * LATENT_DIM, latent.begin() + (size_t) (start + overlap) * LATENT_DIM);
+        job.seed    = req.seed;
+        job.redo    = std::min(overlap, req.redo);
+        job.steps   = req.steps;
+        job.sampler = req.sampler;
+        std::vector<float> window_latent, pcm;
+        const double       began_window = since();
+        {
+            Turn turn(turns_);
+            window_latent = audio_.denoise(job);
+            if (cancelled()) throw Cancelled();
+            pcm = audio_.decode(window_latent, end - start, committed - (int64_t) start * SAMPLES_PER_FRAME, false);
+        }
+        worked += since() - began_window;
+        windows++;
+        const size_t frames = pcm.size() / 2;
+        const size_t fade   = std::min(pending.size() / 2, frames);
+        for (size_t i = 0; i < fade; i++) {
+            const float w = fade > 1 ? (float) i / (float) (fade - 1) : 0.0f;
+            for (int c = 0; c < 2; c++) pcm[i * 2 + c] = (1 - w) * pending[i * 2 + c] + w * pcm[i * 2 + c];
+        }
+        const int64_t stable = (int64_t) (final ? end : std::max(0, end - hold)) * SAMPLES_PER_FRAME;
+        const size_t  count  = (size_t) std::min<int64_t>((int64_t) frames, std::max<int64_t>(0, stable - committed));
+        publish(pcm.data(), count);
+        committed += (int64_t) count;
+        pending.assign(pcm.begin() + count * 2, pcm.end());
+        latent.resize((size_t) start * LATENT_DIM);
+        latent.insert(latent.end(), window_latent.begin(), window_latent.end());
+        progress("render", (int) (committed / SAMPLES_PER_FRAME), std::max(available, (int) (committed / SAMPLES_PER_FRAME)));
+        fprintf(stderr, "[flash] feed window %d: frames %d to %d, %.2f s of work, %.1f s of audio out at %.1f s\n", windows, start, end, since() - began_window,
+                (double) committed / SAMPLE_RATE, since());
+        if (final) break;
+    }
+    if (cancelled()) throw Cancelled();
+    publish(pending.data(), pending.size() / 2);
+    if (music.empty()) throw std::runtime_error("the feed ended before any music tokens came in");
+    fprintf(stderr, "[flash] feed render: %zu tokens, %d windows, first audio %.2f s, %.1f s working, %.1f s waiting on tokens\n", music.size(), windows, first_audio, worked, waited);
+    result.music_tokens = music;
+    if (req.latents) result.latent = latent;
+    result.pcm = std::move(pcm_out);
+    return result;
+}
+
 std::string plan_caption(const std::string & caption) {
     return yaml_caption(caption);
 }

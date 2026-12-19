@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -200,7 +201,19 @@ class Phase {
     Where    where_ = Out;
 };
 
+// music tokens posted to /feed for a /render job, the render pulls them as they come
+struct Feed {
+    std::mutex              mu;
+    std::condition_variable cv;
+    std::vector<int>        tokens;
+    size_t                  read = 0;
+    bool                    done = false;
+    std::chrono::steady_clock::time_point touched = std::chrono::steady_clock::now();
+};
+
 struct State {
+    std::mutex                                   feeds_mu;
+    std::map<std::string, std::shared_ptr<Feed>> feeds;
     Lm                      lm;
     Audio                   audio;
     AudioTok                audiotok;
@@ -610,7 +623,110 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora, Outside out
     }
 }
 
+void run_render(State & st, Job & job, SongRequest req, std::shared_ptr<Feed> feed) {
+    SongCallbacks cb;
+    cb.progress  = [&job](const std::string & stage, int done, int total) { job.set_progress(stage, done, total); };
+    cb.cancelled = [&job] { return job.cancel.load(); };
+    // every window's audio goes out as its own chunk, no 4 s batching here
+    cb.audio = [&job](const float * pcm, size_t frames) { job.add_chunk(wav16(pcm, frames), (double) frames / SAMPLE_RATE); };
+    req.feed = [feed, &job](std::vector<int> & more) {
+        std::unique_lock<std::mutex> lock(feed->mu);
+        feed->cv.wait_for(lock, std::chrono::milliseconds(200), [&] { return feed->read < feed->tokens.size() || feed->done || job.cancel.load(); });
+        if (feed->read < feed->tokens.size()) {
+            more.insert(more.end(), feed->tokens.begin() + feed->read, feed->tokens.end());
+            feed->read = feed->tokens.size();
+            return true;
+        }
+        // a sender that went quiet for two minutes is treated as finished
+        if (!feed->done && std::chrono::steady_clock::now() - feed->touched > std::chrono::seconds(120)) feed->done = true;
+        return !feed->done;
+    };
+    try {
+        const auto started = std::chrono::steady_clock::now();
+        SongResult out     = st.engine->render_feed(req, cb);
+        float      peak    = 0;
+        for (float v : out.pcm) peak = std::max(peak, std::fabs(v));
+        const double gain = peak > 0.999f ? 0.999 / peak : 1.0;
+        if (gain != 1.0)
+            for (float & v : out.pcm) v *= (float) gain;
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        const size_t frames  = out.pcm.size() / 2;
+        json         meta    = json::object();
+        for (auto & [k, v] : out.metadata) meta[k] = v;
+        json summary = {
+            { "seed", req.seed },         { "plan", out.plan },       { "metadata", meta },
+            { "caption", out.caption_used }, { "duration", out.duration_seconds }, { "audio_seconds", (double) frames / SAMPLE_RATE },
+            { "music_tokens", out.music_tokens.size() }, { "seconds", seconds }, { "gain_db", 20 * std::log10(gain) },
+        };
+        std::string body;
+        body += part("audio", "audio/wav", wav16(out.pcm.data(), frames));
+        body += part("result", "application/json", safe_dump(summary, "render result"));
+        body += part("codes", "application/json", json(out.music_tokens).dump());
+        if (req.latents) body += part("latent", "application/octet-stream", std::string((const char *) out.latent.data(), out.latent.size() * sizeof(float)));
+        body += std::string("--") + BOUNDARY + "--\r\n";
+        fprintf(stderr, "[flash] render done: %.1f s of audio in %.1f s\n", (double) frames / SAMPLE_RATE, seconds);
+        job.finish(body, std::string("multipart/mixed; boundary=") + BOUNDARY);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "[flash] render failed: %s\n", e.what());
+        job.fail(job.cancel.load() ? "cancelled" : e.what());
+    }
+    std::lock_guard<std::mutex> lock(st.feeds_mu);
+    st.feeds.erase(job.id);
+}
+
 void register_routes(runo::Routes & svr, State & st) {
+    // render music tokens written elsewhere: body {plan, caption?, lyrics, seed, steps, sampler, first, hop, hold, music_tokens?, done?}, then POST /feed
+    svr.Post("/render", [&st](const httplib::Request & req, httplib::Response & res) {
+        json body = json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object()) return json_error(res, 400, "the request is not json");
+        if (!body.contains("plan") || !body["plan"].is_string() || body["plan"].get<std::string>().find("</think>") == std::string::npos)
+            return json_error(res, 400, "plan must be the finished plan of the song the tokens come from");
+        if (!body.contains("caption")) body["caption"] = "-";
+        SongRequest song;
+        try {
+            song = parse_request(body);
+        } catch (const std::exception & e) {
+            return json_error(res, 400, e.what());
+        }
+        song.stream_first = body.value("first", 50);
+        song.stream_hop   = body.value("hop", 50);
+        song.stream_hold  = body.value("hold", song.redo + 16);
+        auto feed         = std::make_shared<Feed>();
+        feed->tokens      = song.tokens;
+        feed->done        = body.value("done", false);
+        song.tokens.clear();
+        auto job = st.jobs.create("render");
+        {
+            std::lock_guard<std::mutex> lock(st.feeds_mu);
+            st.feeds[job->id] = feed;
+        }
+        st.jobs.push(job, guarded(st, [&st, song, feed](Job & jb) { run_render(st, jb, song, feed); }, true), "render");
+        res.set_content(json({ { "id", job->id } }).dump(), "application/json");
+    });
+    // body {id, tokens, done?}, tokens are music codes 0 to 32767 in order
+    svr.Post("/feed", [&st](const httplib::Request & req, httplib::Response & res) {
+        json body = json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object()) return json_error(res, 400, "the request is not json");
+        std::shared_ptr<Feed> feed;
+        {
+            std::lock_guard<std::mutex> lock(st.feeds_mu);
+            auto it = st.feeds.find(body.value("id", std::string()));
+            if (it != st.feeds.end()) feed = it->second;
+        }
+        if (!feed) return json_error(res, 404, "no render is waiting on that id");
+        size_t total = 0;
+        {
+            std::lock_guard<std::mutex> lock(feed->mu);
+            if (feed->done) return json_error(res, 409, "that render was already told it is done");
+            if (body.contains("tokens") && body["tokens"].is_array())
+                for (auto & v : body["tokens"]) feed->tokens.push_back(std::clamp(v.get<int>(), 0, 32767));
+            feed->done    = body.value("done", false);
+            feed->touched = std::chrono::steady_clock::now();
+            total         = feed->tokens.size();
+        }
+        feed->cv.notify_all();
+        res.set_content(json({ { "ok", true }, { "received", total } }).dump(), "application/json");
+    });
     svr.Post("/synth", [&st](const httplib::Request & req, httplib::Response & res) {
         json body;
         try {

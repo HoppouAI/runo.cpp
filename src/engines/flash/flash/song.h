@@ -75,6 +75,8 @@ struct SongRequest {
     std::string reference_lyrics;                    // the reference's own words, when the song's lyrics were edited away from them
     double      reference_hide = 0.0;                // seconds each side of the matching moment the music stage cannot hear, 0 is off
     std::map<std::string, StageSampling> sampling;
+    int stream_first = 256, stream_hop = 512, stream_hold = 256;  // render_feed windows in frames, hold is the tail that waits for the next window
+    std::function<bool(std::vector<int> &)> feed;  // render_feed pulls music tokens from here, blocks for more, false once the song is done
 };
 
 struct SongResult {
@@ -126,6 +128,8 @@ class Engine {
     Engine(Lm & lm, Audio & audio);
     // throws std::runtime_error, "cancelled" when the callbacks asked to stop, safe to call from several threads with different slots
     SongResult run(const SongRequest & req, const SongCallbacks & cb);
+    // renders music tokens written somewhere else as they arrive, needs req.plan and req.feed, never touches the lm weights
+    SongResult render_feed(const SongRequest & req, const SongCallbacks & cb);
 
   private:
     Lm &    lm_;
