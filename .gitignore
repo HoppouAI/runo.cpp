@@ -4,3 +4,5 @@ build*/
 /models/
 .vs/
 .vscode/
+result
+result-*
