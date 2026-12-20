@@ -74,6 +74,29 @@ cmake --build build --target runo-server
 
 The server lands in `build/bin/runo-server`. On Windows, `scripts\build-cuda.cmd` and `scripts\build-vulkan.cmd` set up the compiler and build into `build-cuda` or `build-vulkan` in one go, and `scripts\build-cuda.cmd build-cuda 70` makes a V100 only build. On Linux there are `scripts/build-cuda.sh` and `scripts/build-vulkan.sh`.
 
+### Nix
+
+The repo is a flake, so on Linux Nix can do the whole build for you.
+
+```sh
+nix build .#runo-cpp        # Vulkan and CPU
+nix build .#runo-cpp-cuda   # CUDA and Vulkan, x86_64 only
+```
+
+The server lands in `result/bin/runo-server`. `nix develop` drops you in a shell with CMake, Ninja and the Vulkan headers if you would rather run the build yourself.
+
+The CUDA package builds for every card generation the toolkit supports, which takes a while. To build for just your card, override `cudaArchitectures` from your own flake:
+
+```nix
+runo-cpp.packages.x86_64-linux.runo-cpp-cuda.override { cudaArchitectures = "120a-real"; }
+```
+
+| Argument | What it does |
+|---|---|
+| `cudaSupport` | NVIDIA build, off by default, on in `runo-cpp-cuda` |
+| `vulkanSupport` | Vulkan build, on by default |
+| `cudaArchitectures` | The `CMAKE_CUDA_ARCHITECTURES` list, unset by default so every generation is built |
+
 ## Run
 
 ```sh
