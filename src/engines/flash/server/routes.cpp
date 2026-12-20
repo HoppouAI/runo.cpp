@@ -399,7 +399,7 @@ SongRequest parse_request(const json & j) {
         }
     }
     r.sampler = j.value("sampler", std::string("ab3"));
-    if (r.sampler != "ab3" && r.sampler != "euler" && r.sampler != "euler16" && r.sampler != "euler50" && r.sampler != "midpoint") throw std::runtime_error("unknown sampler");
+    if (r.sampler != "ab3" && r.sampler != "euler" && r.sampler != "euler16" && r.sampler != "euler50" && r.sampler != "midpoint" && r.sampler != "er_sde") throw std::runtime_error("unknown sampler");
     r.steps = j.value("steps", r.sampler == "ab3" ? 15 : r.sampler == "euler50" ? 50 : 16);
     if (r.steps < 1 || r.steps > 100) throw std::runtime_error("steps must be 1 to 100");
     r.redo = j.value("redo", 16);
@@ -1019,6 +1019,7 @@ void register_routes(runo::Routes & svr, State & st) {
             { "max_batch", 1 },
             { "parallel", st.mem.mode == "low" ? 1 : st.mem.parallel },
             { "yue2_renderer", (bool) runo::yue2_renderer() },
+            { "samplers", json::array({ "ab3", "midpoint", "er_sde", "euler", "euler16", "euler50" }) },
             { "pending", st.jobs.pending() },
             { "memory", st.mem.mode },
             { "idle_unload", st.mem.idle },

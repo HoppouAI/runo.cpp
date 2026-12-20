@@ -176,6 +176,78 @@ static FlowState flow_sample(const std::string & sampler,
     return x0;
 }
 
+static double flow_er_scale(double x) {
+    return x * (std::exp(std::pow(x, 0.3)) + 10.0);
+}
+
+// er sde 3 like comfy's er_sde and the yue2 one, one pass per step, x0 = x - t v
+static FlowState flow_sample_er_sde(const FlowPredict & predict, const FlowState & noise, int steps, float shift, uint64_t seed,
+                                    const FlowState * init = nullptr, double start = 1.0) {
+    std::vector<double> times = flow_times(steps, shift);
+    for (auto & t : times) t *= start;
+    const size_t n = noise.size();
+    const int    rows = (int) (n / 128), pts = 200;
+    FlowState    state(n), x0(n), old_x0(n), d(n), old_d(n);
+    for (size_t i = 0; i < n; i++) {
+        state[i] = (float) ((1 - start) * (init ? (*init)[i] : 0.0f) + start * noise[i]);
+    }
+    std::vector<double> lam(times.size());
+    for (size_t i = 0; i < times.size(); i++) {
+        const double t = std::min(times[i], 1.0 - 1e-4);
+        lam[i]         = t / (1.0 - t);
+    }
+    for (int i = 0; i < steps; i++) {
+        const double t = times[i], t_next = times[i + 1];
+        FlowState    v = predict(state, state, t);
+        for (size_t k = 0; k < n; k++) {
+            x0[k] = state[k] - (float) t * v[k];
+        }
+        if (t_next <= 0.0) {
+            return x0;
+        }
+        const double ls = lam[i], lt = lam[i + 1];
+        const double a_s = 1.0 - std::min(t, 1.0 - 1e-4), a_t = 1.0 - t_next;
+        const double r = flow_er_scale(lt) / flow_er_scale(ls);
+        const double c_x = a_t / a_s * r, c_0 = a_t * (1.0 - r);
+        for (size_t k = 0; k < n; k++) {
+            state[k] = (float) (c_x * state[k] + c_0 * x0[k]);
+        }
+        const int stage = std::min(3, i + 1);
+        if (stage >= 2) {
+            const double dl = lt - ls, h = -dl / pts;
+            double       s = 0.0, s_u = 0.0;
+            for (int p = 0; p < pts; p++) {
+                const double pos = lt + p * h, sc = flow_er_scale(pos);
+                s += 1.0 / sc;
+                s_u += (pos - ls) / sc;
+            }
+            s *= h;
+            s_u *= h;
+            const double c_d = a_t * (dl + s * flow_er_scale(lt));
+            const double inv = 1.0 / (ls - lam[i - 1]);
+            for (size_t k = 0; k < n; k++) {
+                d[k] = (float) ((x0[k] - old_x0[k]) * inv);
+                state[k] += (float) (c_d * d[k]);
+            }
+            if (stage >= 3) {
+                const double c_u = a_t * (dl * dl / 2.0 + s_u * flow_er_scale(lt));
+                const double inv_u = 2.0 / (ls - lam[i - 2]);
+                for (size_t k = 0; k < n; k++) {
+                    state[k] += (float) (c_u * (d[k] - old_d[k]) * inv_u);
+                }
+            }
+            old_d.swap(d);
+        }
+        const double       sigma = std::sqrt(std::max(0.0, lt * lt - ls * ls * r * r)) * a_t;
+        const FlowState    eps   = dit_seeded_noise(rows, seed + 0x9e3779b9ULL * (uint64_t) (i + 1));
+        for (size_t k = 0; k < n; k++) {
+            state[k] += (float) sigma * eps[k];
+        }
+        old_x0.swap(x0);
+    }
+    return state;
+}
+
 struct DitRequest {
     std::vector<int32_t> music_tokens;   // one token per frame
     std::vector<float>   prompt, lyric;  // encoder outputs
@@ -184,7 +256,7 @@ struct DitRequest {
     std::vector<float>   noise;         // [frames, 128], or empty to draw it from the seed
     uint64_t             seed;
     int                  redo, steps;    // steps counts solver intervals
-    std::string          sampler;        // "ab3", "euler16" or "euler50"
+    std::string          sampler;        // "ab3", "midpoint", "er_sde", "euler16" or "euler50"
     bool                 full_context;   // denoise a whole song instead of one streaming window
     std::vector<float>   init;           // [frames, 128] start latent, empty starts from pure noise
     float                init_noise = 1.0f;
@@ -243,8 +315,10 @@ static std::vector<float> dit_generate(Dit * m, const DitRequest & r) {
     const bool seeded  = !r.init.empty() && r.init_noise < 1.0f;
     FlowState  start_x = c.source;
     if (seeded) std::copy_n(r.init.begin(), std::min(r.init.size(), (size_t) frames * 128), start_x.begin());
-    FlowState  result = flow_sample(ab3 ? "ab3" : mid ? "midpoint" : "euler", predict, initial, ab3 ? r.steps + 1 : mid ? r.steps * 2 : r.steps, m->shift,
-                                    seeded ? &start_x : nullptr, seeded ? std::clamp((double) r.init_noise, 0.01, 1.0) : 1.0);
+    const double start = seeded ? std::clamp((double) r.init_noise, 0.01, 1.0) : 1.0;
+    FlowState    result = r.sampler == "er_sde" ? flow_sample_er_sde(predict, initial, r.steps, m->shift, r.seed, seeded ? &start_x : nullptr, start)
+                                                : flow_sample(ab3 ? "ab3" : mid ? "midpoint" : "euler", predict, initial, ab3 ? r.steps + 1 : mid ? r.steps * 2 : r.steps,
+                                                              m->shift, seeded ? &start_x : nullptr, start);
     result.resize((size_t) frames * 128);
     std::copy_n(r.reference.begin(), (size_t) locked * 128, result.begin());
     // The redone frames fade from the previous window's latents into the new ones.
