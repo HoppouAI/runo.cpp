@@ -305,6 +305,9 @@ bool Pipeline::stream(const SongRequest & request, const PlanResult & plan, cons
     nar.soft      = overrides.stream_soft;
     nar.lookahead = overrides.stream_lookahead;
     nar.cache     = engine_.stream_cache(overrides.stream_slot);
+    nar.ref_codec   = overrides.ref_codec;
+    nar.ref_latents = overrides.ref_latents;
+    nar.ref_every   = overrides.ref_every;
     PieceRenderer      pieces(engine_, plan.prefix, nar, request.seed);
     const VaeHparams & vh    = vae_->hparams();
     const int          halo  = vh.halo_frames;

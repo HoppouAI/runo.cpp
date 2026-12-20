@@ -90,6 +90,9 @@ struct StageOverrides {
     std::string                  blend_lyrics;
     std::vector<ActiveSlider>    sliders;                  // composing stage adapters, the renderer never runs them
     int                          stream_slot = 0;          // which stream cache a fed render uses
+    const std::vector<int32_t> * ref_codec   = nullptr;    // renderer reference, real audio tokens plus their latents
+    const std::vector<float> *   ref_latents = nullptr;
+    bool                         ref_every   = false;
     std::function<void(const std::function<void()> &)> stream_turn;  // runs one piece while holding the gpu turn, set when fed streams share the engine
 };
 

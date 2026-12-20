@@ -295,7 +295,10 @@ bool PieceRenderer::render(const std::vector<int32_t> & codec, int begin, int en
     const int stop  = std::min((int) codec.size(), end + look_);
     const int count = stop - lo;
     const int held  = begin - lo;
-    if (!engine_.reserve((int) prefix_.size() + 2 * count + 4, err, cache)) {
+    const bool use_ref = options_.ref_codec && options_.ref_latents && !options_.ref_codec->empty() && (options_.ref_every || begin == 0);
+    const int  rn      = use_ref ? (int) options_.ref_codec->size() : 0;
+    const int  all     = rn + count;
+    if (!engine_.reserve((int) prefix_.size() + 2 * all + 4, err, cache)) {
         return false;
     }
     if (!primed_) {
@@ -312,6 +315,9 @@ bool PieceRenderer::render(const std::vector<int32_t> & codec, int begin, int en
     latents_.resize((size_t) end * latent_, 0.0f);
     engine_.cache(cache).n_used = (int) prefix_.size();
     std::vector<int32_t> tokens;
+    for (int i = 0; i < rn; i++) {
+        tokens.push_back((*options_.ref_codec)[(size_t) i] + proto::CODEC_OFFSET);
+    }
     for (int i = lo; i < stop; i++) {
         tokens.push_back(codec[(size_t) i] + proto::CODEC_OFFSET);
     }
@@ -319,21 +325,34 @@ bool PieceRenderer::render(const std::vector<int32_t> & codec, int begin, int en
     if (!engine_.extend(tokens, cancelled, err, cache)) {
         return false;
     }
-    ChunkSolver solver(engine_, count, shift_);
+    ChunkSolver solver(engine_, all, shift_);
     if (!solver.init(err)) {
         return false;
     }
-    std::vector<float> state(noise_.begin() + (size_t) lo * latent_, noise_.begin() + (size_t) stop * latent_);
+    if (rn > 0 && ref_noise_.size() != (size_t) rn * latent_) {
+        Rng ref_rng(options_.steps * 7919ULL + 0x2545f4914f6cdd1dULL);
+        ref_noise_.resize((size_t) rn * latent_);
+        ref_rng.fill_normal(ref_noise_.data(), ref_noise_.size());
+    }
+    std::vector<float> state;
+    state.reserve((size_t) all * latent_);
+    if (rn > 0) state.insert(state.end(), ref_noise_.begin(), ref_noise_.end());
+    state.insert(state.end(), noise_.begin() + (size_t) lo * latent_, noise_.begin() + (size_t) stop * latent_);
     const float *      fixed = latents_.data() + (size_t) lo * latent_;
     const float *      fresh = noise_.data() + (size_t) lo * latent_;
+    const float *      rfix  = rn > 0 ? options_.ref_latents->data() : nullptr;
     const bool         soft  = options_.soft;
     const int          latent = latent_;
     PinFn              pin   = [&](std::vector<float> & s, double t) {
+        for (size_t i = 0; i < (size_t) rn * latent; i++) {
+            s[i] = (float) t * ref_noise_[i] + (float) (1.0 - t) * rfix[i];
+        }
         for (int f = 0; f < held; f++) {
             const float keep = soft ? 1.0f - ((float) f + 0.5f) / (float) held : 1.0f;
             for (int c = 0; c < latent; c++) {
                 const size_t i = (size_t) f * latent + c;
-                s[i]           = keep * ((float) t * fresh[i] + (float) (1.0 - t) * fixed[i]) + (1.0f - keep) * s[i];
+                const size_t o = (size_t) (rn + f) * latent + c;
+                s[o]           = keep * ((float) t * fresh[i] + (float) (1.0 - t) * fixed[i]) + (1.0f - keep) * s[o];
             }
         }
     };
@@ -343,14 +362,14 @@ bool PieceRenderer::render(const std::vector<int32_t> & codec, int begin, int en
             progress_(steps_done_, std::max(steps_total_, steps_done_));
         }
     };
-    if (!solve(options_.er_sde, solver, state, 1.0, options_.steps, (int) prefix_.size() + count + 1, sde_rng_, cancelled, step_done, err, cache,
-               held > 0 ? &pin : nullptr)) {
+    if (!solve(options_.er_sde, solver, state, 1.0, options_.steps, (int) prefix_.size() + all + 1, sde_rng_, cancelled, step_done, err, cache,
+               held + rn > 0 ? &pin : nullptr)) {
         return false;
     }
     if (!finite(state, err)) {
         return false;
     }
-    std::copy(state.begin(), state.begin() + (size_t) (end - lo) * latent_, latents_.begin() + (size_t) lo * latent_);
+    std::copy(state.begin() + (size_t) rn * latent_, state.begin() + (size_t) (rn + end - lo) * latent_, latents_.begin() + (size_t) lo * latent_);
     return true;
 }
 

@@ -159,6 +159,11 @@ void handle_generate(ServerState & st, const httplib::Request & req, httplib::Re
         if (content.empty() || content.size() % (proto::LATENT_DIM * sizeof(float))) return json_error(res, 400, "src_latents must be raw f32 [frames * 64]");
         request.src_latents.assign((const float *) content.data(), (const float *) content.data() + content.size() / sizeof(float));
     }
+    if (req.is_multipart_form_data() && req.form.has_file("ref_latents")) {
+        const std::string & content = req.form.get_file("ref_latents").content;
+        if (content.size() != request.ref_tokens.size() * proto::LATENT_DIM * sizeof(float)) return json_error(res, 400, "ref_latents must be raw f32 [ref_tokens * 64]");
+        request.ref_latents.assign((const float *) content.data(), (const float *) content.data() + content.size() / sizeof(float));
+    }
     if (request.song.style.empty() || request.song.lyrics.empty()) return json_error(res, 400, "style and lyrics are required");
     std::string model = j.value("model", "");
     if (!model.empty() && !st.service.find("lm", model)) return json_error(res, 400, "unknown model '" + model + "'");

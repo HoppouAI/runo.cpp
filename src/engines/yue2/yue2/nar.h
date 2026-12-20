@@ -25,6 +25,9 @@ struct NarOptions {
     int                          lookahead  = 0;        // frames past each piece it also renders and drops, so its tail has context
     bool                         er_sde     = false;    // stochastic er sde solver instead of the midpoint ode, one forward per step
     int                          cache      = 2;        // kv cache the pieces render in, streams running together each get their own
+    const std::vector<int32_t> * ref_codec   = nullptr;  // real audio held in front of a piece so its sound carries over
+    const std::vector<float> *   ref_latents = nullptr;  // [ref frames, latent_dim], pinned the whole way
+    bool                         ref_every   = false;    // every piece hears the reference, not just the first one
 };
 
 // renders codec tokens piece by piece as they arrive, each piece crossfades into the one before it
@@ -51,6 +54,7 @@ class PieceRenderer {
     Rng                          rng_;
     Rng                          sde_rng_;
     std::vector<float>           noise_;
+    std::vector<float>           ref_noise_;
     std::vector<float>           latents_;
     ProgressFn                   progress_;
     int                          latent_  = 0;

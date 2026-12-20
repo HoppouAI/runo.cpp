@@ -95,6 +95,10 @@ StageOverrides Request::overrides() const {
     o.blend_abc     = blend_abc;
     o.blend_lyrics  = blend_lyrics;
     o.sliders       = active_sliders;
+    const bool ref  = !ref_tokens.empty() && ref_latents.size() == ref_tokens.size() * (size_t) proto::LATENT_DIM;
+    o.ref_codec     = ref ? &ref_tokens : nullptr;
+    o.ref_latents   = ref ? &ref_latents : nullptr;
+    o.ref_every     = ref_every;
     return o;
 }
 
@@ -231,6 +235,17 @@ bool request_from_json(const json & j, Request & out, std::string * err) {
     for (int32_t c : out.prompt_tokens) {
         if (c < 0 || c >= proto::CODEC_SIZE) {
             if (err) *err = "prompt_tokens out of range";
+            return false;
+        }
+    }
+    out.ref_every = j.value("ref_every", false);
+    if (j.contains("ref_tokens") && !read_tokens(j["ref_tokens"], out.ref_tokens)) {
+        if (err) *err = "ref_tokens must be an integer array";
+        return false;
+    }
+    for (int32_t c : out.ref_tokens) {
+        if (c < 0 || c >= proto::CODEC_SIZE) {
+            if (err) *err = "ref_tokens out of range";
             return false;
         }
     }

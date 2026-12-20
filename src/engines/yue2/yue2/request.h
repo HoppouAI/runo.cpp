@@ -55,6 +55,9 @@ struct Request {
     std::vector<int32_t> prompt_tokens;        // real audio codec tokens forced in front of the performance
     bool                 cut_prompt = true;    // true (the forced part is dropped from the audio)
     bool                 stream     = false;   // false (render and decode in pieces while the performance is written, job serves the pieces)
+    std::vector<int32_t> ref_tokens;           // renderer reference clip tokens, needs ref_latents from the multipart part
+    std::vector<float>   ref_latents;          // [ref frames * 64], never echoed back in json
+    bool                 ref_every = false;    // false (only the first piece hears the reference)
     std::vector<SliderUse>    sliders;         // [] (composing stage sliders by name, strength 0 to 2, 1 is the trained end)
     std::vector<ActiveSlider> active_sliders;  // filled in by the service once the files are loaded, never echoed
 
