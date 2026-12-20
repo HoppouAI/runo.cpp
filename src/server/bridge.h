@@ -13,6 +13,8 @@ struct CodecRender {
     std::string tags, lyrics, abc, model, vae, solver;
     uint64_t    seed  = 0;
     int         steps = 0;
+    std::vector<int>   ref_tokens;   // a real clip the renderer hears in front of every piece
+    std::vector<float> ref_latents;  // its yue2 vae latents, [ref_tokens * 64]
     std::function<bool(std::vector<int> & more)>          pull;  // blocks for new codes, false once the song has no more
     std::function<void(const float * stereo, size_t frames)> audio;  // 48 kHz interleaved stereo, in order
     std::function<bool()>                                  cancelled;

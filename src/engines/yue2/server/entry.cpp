@@ -43,6 +43,17 @@ bool render_codes(const runo::CodecRender & r, std::string * err) {
     if (!r.vae.empty()) j["vae"] = r.vae;
     Request request;
     if (!request_from_json(j, request, err)) return false;
+    if (!r.ref_tokens.empty() && r.ref_latents.size() == r.ref_tokens.size() * (size_t) proto::LATENT_DIM) {
+        for (int c : r.ref_tokens) {
+            if (c < 0 || c >= proto::CODEC_SIZE) {
+                if (err) *err = "yue2 ref_tokens out of range";
+                return false;
+            }
+        }
+        request.ref_tokens.assign(r.ref_tokens.begin(), r.ref_tokens.end());
+        request.ref_latents = r.ref_latents;
+        request.ref_every   = true;
+    }
     if (!r.model.empty() && !g_state->service.find("lm", r.model)) {
         if (err) *err = "unknown yue2 model '" + r.model + "'";
         return false;

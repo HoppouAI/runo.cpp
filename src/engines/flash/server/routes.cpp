@@ -325,6 +325,8 @@ struct Outside {
     bool        on = false;
     std::string tags, lyrics, model, vae, solver;
     int         steps = 0;
+    std::vector<int>   ref_tokens;
+    std::vector<float> ref_latents;
 };
 
 Outside parse_outside(const json & j) {
@@ -341,6 +343,11 @@ Outside parse_outside(const json & j) {
     o.vae    = y.value("vae", std::string());
     o.solver = y.value("solver", std::string());
     o.steps  = std::clamp(y.value("steps", 0), 0, 200);
+    if (y.contains("ref_tokens") && y.contains("ref_latents")) {
+        o.ref_tokens  = y["ref_tokens"].get<std::vector<int>>();
+        o.ref_latents = y["ref_latents"].get<std::vector<float>>();
+        if (o.ref_latents.size() != o.ref_tokens.size() * 64) throw std::runtime_error("yue2 ref_latents must hold 64 values per ref token");
+    }
     return o;
 }
 
@@ -543,6 +550,8 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora, Outside out
                 r.vae       = outside.vae;
                 r.solver    = outside.solver;
                 r.steps     = outside.steps;
+                r.ref_tokens  = outside.ref_tokens;
+                r.ref_latents = outside.ref_latents;
                 r.seed      = req.seed;
                 r.pull      = pull;
                 r.audio     = audio;
