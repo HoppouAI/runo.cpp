@@ -28,6 +28,7 @@ struct Recipe {
     double           temperature = 1.0, top_p = 1.0, penalty = 1.0;
     int32_t          allow_first = -1, allow_last = -1, block_first = -1, block_last = -1;
     int              draft = 0;
+    bool             guide_within = false;  // guidance only reweights the tokens the plain lane would sample from
     std::vector<int> stops;
 };
 

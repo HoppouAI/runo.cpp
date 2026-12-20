@@ -65,6 +65,7 @@ struct SongRequest {
     float       dehiss  = 0.0f;   // hissyfilter strength on the finished song, 0 is off
     int         draft_text = 7, draft_music = 0;
     bool        draft_guided = true;  // the drafter keeps running when guidance lanes are on
+    bool        guidance_within = false;  // guidance picks only among the tokens the plain lane would sample
     double      guidance = 1.0;                      // lm guidance scale, 1 is off
     std::string guidance_null   = "caption";         // negative lane user prompt: input, input_ref or caption (keeps the lyrics)
     std::string guidance_keep   = "meta,score";      // what the negative lane keeps: plan, meta (plan minus caption), score, or none

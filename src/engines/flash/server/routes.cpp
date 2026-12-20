@@ -424,6 +424,7 @@ SongRequest parse_request(const json & j) {
     r.draft_text  = j.value("draft_text", 7);
     r.draft_music = j.value("draft_music", 0);
     r.draft_guided = j.value("draft_guided", true);
+    r.guidance_within = j.value("guidance_within", false);
     r.reference   = j.value("reference", std::string());
     if (j.contains("reference_tokens") && j["reference_tokens"].is_array()) {
         for (auto & v : j["reference_tokens"]) {

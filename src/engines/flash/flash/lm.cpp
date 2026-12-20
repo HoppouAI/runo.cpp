@@ -151,6 +151,7 @@ struct Lm::Impl {
     void          aim_hide(Slot & s, int lane, const std::vector<llama_token> & ids);
     const float * decode_prompt(Slot & s, const std::vector<llama_token> & ids);
     void          distribution(const Recipe & r, const float * logits, const std::vector<llama_token> & stage, Distribution & out) const;
+    void          guided_distribution(const Recipe & r, const float * plain, const float * mixed, const std::vector<llama_token> & stage, Distribution & out, std::vector<float> & scratch) const;
     void          set_output_range(Slot & s, const Recipe & r);
     void          prepare_speculative(Slot & s, const std::vector<llama_token> & ids);
     void          markov_open(const std::string & path);
@@ -374,6 +375,21 @@ void Lm::Impl::distribution(const Recipe & r, const float * logits, const std::v
     for (auto & choice : out) choice.p /= kept;
 }
 
+// candidates come from the plain lane, so strong weights cant drag in tokens the model itself finds unlikely
+void Lm::Impl::guided_distribution(const Recipe & r, const float * plain, const float * mixed, const std::vector<llama_token> & stage, Distribution & out, std::vector<float> & scratch) const {
+    if (!r.guide_within) return distribution(r, mixed, stage, out);
+    Distribution allowed;
+    distribution(r, plain, stage, allowed);
+    if (scratch.size() != (size_t) n_vocab) scratch.assign(n_vocab, -1e30f);
+    for (auto & choice : allowed) scratch[choice.token] = mixed[choice.token];
+    distribution(r, scratch.data(), stage, out);
+    for (auto & choice : allowed) scratch[choice.token] = -1e30f;
+    Distribution kept;
+    for (auto & choice : out)
+        if (choice.p > 0) kept.push_back(choice);
+    if (!kept.empty()) out.swap(kept);
+}
+
 void Lm::Impl::set_output_range(Slot & s, const Recipe & r) {
     int32_t first = 0, count = 0;
     if (r.allow_first >= 0) {
@@ -484,7 +500,8 @@ SampleResult Lm::Impl::sample_guided(Slot & s, const Recipe & r, std::vector<lla
     } else if (r.block_first >= 0 && r.block_last == n_vocab - 1) {
         high = r.block_first - 1;
     }
-    std::vector<float> mixed(n_vocab), held(n_vocab);
+    std::vector<float> mixed(n_vocab), held(n_vocab), scratch;
+    const float *      plain = held.data();
     auto push = [&](int lane, const float * with, const float * without) {
         const float g = (float) (lanes[lane].live ? *lanes[lane].live : lanes[lane].scale) - 1.0f;
         if (g == 0.0f) return;
@@ -520,7 +537,7 @@ SampleResult Lm::Impl::sample_guided(Slot & s, const Recipe & r, std::vector<lla
             result.end = SampleEnd::Halted;
             break;
         }
-        distribution(r, mixed.data(), stage, choices);
+        guided_distribution(r, plain, mixed.data(), stage, choices, scratch);
         const llama_token token = pick(choices, uniform(random));
         if (std::find(r.stops.begin(), r.stops.end(), token) != r.stops.end()) {
             result.end     = SampleEnd::Stop;
@@ -541,6 +558,7 @@ SampleResult Lm::Impl::sample_guided(Slot & s, const Recipe & r, std::vector<lla
         }
         s.decoded.push_back(token);
         const float * prompt = p.rows[0].data();
+        plain                = prompt;
         std::copy(prompt + low, prompt + high + 1, mixed.begin() + low);
         for (int lane = 0; lane < count; lane++) {
             s.decoded_neg[lane].push_back(token);
@@ -806,7 +824,7 @@ SampleResult Lm::Impl::sample_speculative_guided(Slot & s, const Recipe & r, con
     int                       produced = 0;
     llama_tokens              greedy;
     common_batch              batch(context);
-    std::vector<float>        corrected(n_vocab), mixed(n_vocab);
+    std::vector<float>        corrected(n_vocab), mixed(n_vocab), scratch;
     std::vector<Distribution> q;
     Distribution              p;
 
@@ -877,7 +895,7 @@ SampleResult Lm::Impl::sample_speculative_guided(Slot & s, const Recipe & r, con
                 const float * without = llama_get_logits_ith(context, (lane + 1) * steps + j);
                 for (size_t i = 0; i < width; i++) mixed[low + i] += g * (with[low + i] - without[low + i]);
             }
-            distribution(r, mixed.data(), stage, p);
+            guided_distribution(r, with, mixed.data(), stage, p, scratch);
             llama_token token;
             bool        took = false;
             if (j == (int) proposed.size()) {

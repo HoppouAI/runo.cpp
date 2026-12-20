@@ -926,6 +926,7 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
             r.block_last  = last_;
         }
         r.draft = stage == "music" ? req.draft_music : req.draft_text;
+        r.guide_within = req.guidance_within;
         std::vector<Lane> lanes;
         double            live_style = req.guidance, live_heard = req.reference_guidance;
         // in the plan only the caption is guided, tempo, key and length stay the model's own call
