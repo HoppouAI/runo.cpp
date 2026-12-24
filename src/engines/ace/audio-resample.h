@@ -3,9 +3,13 @@
 // Kaiser-windowed sinc filter. No external dependencies.
 // Part of acestep.cpp. MIT license.
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
+#include <vector>
 
 #ifndef M_PI
 #    define M_PI 3.14159265358979323846
@@ -52,7 +56,7 @@ static double audio_resample_bessel_i0(double x) {
 static void audio_resample_build_table(float table[][RESAMPLE_N_TAPS], double fc, double beta) {
     double inv_i0b = 1.0 / audio_resample_bessel_i0(beta);
 
-    for (int p = 0; p < RESAMPLE_N_PHASES; p++) {
+    for (int p = 0; p <= RESAMPLE_N_PHASES; p++) {
         double frac = (double) p / (double) RESAMPLE_N_PHASES;
 
         for (int tap = 0; tap < RESAMPLE_N_TAPS; tap++) {
@@ -133,7 +137,7 @@ static float * audio_resample(const float * in, int n_in, int sr_in, int sr_out,
 
     // build polyphase filter table (one-time cost: ~16K coeff, microseconds)
     float(*table)[RESAMPLE_N_TAPS] =
-        (float(*)[RESAMPLE_N_TAPS]) malloc(RESAMPLE_N_PHASES * RESAMPLE_N_TAPS * sizeof(float));
+        (float(*)[RESAMPLE_N_TAPS]) malloc((RESAMPLE_N_PHASES + 1) * RESAMPLE_N_TAPS * sizeof(float));
     if (!table) {
         free(out);
         *n_out = 0;
@@ -141,57 +145,56 @@ static float * audio_resample(const float * in, int n_in, int sr_in, int sr_out,
     }
     audio_resample_build_table(table, fc, beta);
 
-    float ratio_f   = (float) ratio;
-    float inv_ratio = 1.0f / ratio_f;
+    const int total = *n_out;
+    auto      run   = [=](int i0, int i1) {
+        for (int i = i0; i < i1; i++) {
+            // whole number position, a float one loses the fraction a minute or two into a song
+            int64_t pos      = (int64_t) i * sr_in;
+            int     center_i = (int) (pos / sr_out);
+            float   phase_f  = (float) ((double) (pos % sr_out) * RESAMPLE_N_PHASES / sr_out);
+            int     phase    = (std::min)((int) phase_f, RESAMPLE_N_PHASES - 1);
+            float   mix      = phase_f - (float) phase;
+            int     base     = center_i - RESAMPLE_HALF_LEN + 1;
+            bool    inside   = base >= 0 && base + RESAMPLE_N_TAPS <= n_in;
 
-    for (int ch = 0; ch < nch; ch++) {
-        const float * src = in + ch * n_in;
-        float *       dst = out + ch * (*n_out);
-
-        for (int i = 0; i < *n_out; i++) {
-            // position in input sample space
-            float center   = (float) i * inv_ratio;
-            int   center_i = (int) floorf(center);
-            float frac     = center - (float) center_i;
-
-            // phase index + interpolation fraction between adjacent phases
-            float phase_f   = frac * (float) RESAMPLE_N_PHASES;
-            int   phase     = (int) phase_f;
-            float phase_mix = phase_f - (float) phase;
-            if (phase >= RESAMPLE_N_PHASES - 1) {
-                phase     = RESAMPLE_N_PHASES - 2;
-                phase_mix = 1.0f;
-            }
-
-            int base = center_i - RESAMPLE_HALF_LEN + 1;
-
-            // dot product with linear interpolation between adjacent phases
-            // (avoids quantization artifacts from 256 discrete phases)
             const float * h0 = table[phase];
             const float * h1 = table[phase + 1];
-
-            float sum = 0.0f;
-            float wgt = 0.0f;
-
+            float         h[RESAMPLE_N_TAPS];
+            float         wgt = 0.0f;
             for (int tap = 0; tap < RESAMPLE_N_TAPS; tap++) {
-                float h = h0[tap] + phase_mix * (h1[tap] - h0[tap]);
-
-                // clamp to input bounds (repeat edge samples)
-                int idx = base + tap;
-                if (idx < 0) {
-                    idx = 0;
-                }
-                if (idx >= n_in) {
-                    idx = n_in - 1;
-                }
-
-                sum += src[idx] * h;
-                wgt += h;
+                h[tap] = h0[tap] + mix * (h1[tap] - h0[tap]);
             }
-
-            // normalize to compensate for edge effects
-            dst[i] = (wgt > 1e-12f) ? sum / wgt : 0.0f;
+            for (int tap = 0; tap < RESAMPLE_N_TAPS; tap++) {
+                wgt += h[tap];
+            }
+            for (int ch = 0; ch < nch; ch++) {
+                const float * src = in + (size_t) ch * n_in;
+                float         edge[RESAMPLE_N_TAPS];
+                const float * x = inside ? src + base : edge;
+                for (int tap = 0; !inside && tap < RESAMPLE_N_TAPS; tap++) {
+                    edge[tap] = src[(std::min)((std::max)(base + tap, 0), n_in - 1)];
+                }
+                float acc[8] = { 0 };
+                for (int tap = 0; tap < RESAMPLE_N_TAPS; tap += 8) {
+                    for (int k = 0; k < 8; k++) {
+                        acc[k] += x[tap + k] * h[tap + k];
+                    }
+                }
+                float sum = (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
+                out[(size_t) ch * total + i] = wgt > 1e-12f ? sum / wgt : 0.0f;
+            }
         }
+    };
+
+    int nt = (std::max)(1, (std::min)((int) std::thread::hardware_concurrency() / 2, 16));
+    nt     = (std::min)(nt, total / 65536 + 1);
+    std::vector<std::thread> workers;
+    for (int t = 1; t < nt; t++) {
+        workers.emplace_back(run, (int) ((int64_t) total * t / nt), (int) ((int64_t) total * (t + 1) / nt));
+    }
+    run(0, (int) ((int64_t) total / nt));
+    for (auto & w : workers) {
+        w.join();
     }
 
     free(table);
