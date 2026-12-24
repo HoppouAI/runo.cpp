@@ -6,12 +6,14 @@
 #include "ggml.h"
 #include "gguf-weights.h"
 #include "progress.h"
+#include "timer.h"
 
 #include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <string>
 #include <thread>
 #include <vector>
@@ -47,6 +49,36 @@ struct BSRMask {
     ggml_tensor *w1, *b1, *w2, *b2;
 };
 
+// pinned when the gpu has it, the masks come back about twice as fast
+struct BSRHostBuf {
+    ggml_backend_buffer_t buf = nullptr;
+    std::vector<float>    heap;
+    size_t                size = 0;
+
+    float * get(ggml_backend_t backend, size_t n) {
+        if (n > size) {
+            release();
+            ggml_backend_dev_t         dev  = ggml_backend_get_device(backend);
+            ggml_backend_buffer_type_t type = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+            buf                             = type ? ggml_backend_buft_alloc_buffer(type, n * sizeof(float)) : nullptr;
+            if (!buf) {
+                heap.resize(n);
+            }
+            size = n;
+        }
+        return buf ? (float *) ggml_backend_buffer_get_base(buf) : heap.data();
+    }
+
+    void release() {
+        if (buf) {
+            ggml_backend_buffer_free(buf);
+        }
+        buf = nullptr;
+        std::vector<float>().swap(heap);
+        size = 0;
+    }
+};
+
 struct BSRModel {
     BSRConfig             cfg;
     std::vector<BSRGroup> groups;
@@ -57,7 +89,8 @@ struct BSRModel {
     std::vector<float>    window;
 
     // per chunk buffers kept between chunks, fresh gigabytes every chunk cost more than the math
-    std::vector<std::vector<float>> raw, masked;
+    BSRHostBuf         raw, grouped;
+    std::vector<float> spec[3], part, frame, env, acc, wave;
 
     ggml_backend_t       backend;
     ggml_backend_t       cpu_backend;
@@ -195,7 +228,16 @@ static bool bsr_load(BSRModel * m, const char * path) {
     return true;
 }
 
+static void bsr_drop_buffers(BSRModel * m) {
+    m->raw.release();
+    m->grouped.release();
+    for (auto * v : { &m->spec[0], &m->spec[1], &m->spec[2], &m->part, &m->frame, &m->env, &m->acc, &m->wave }) {
+        std::vector<float>().swap(*v);
+    }
+}
+
 static void bsr_free(BSRModel * m) {
+    bsr_drop_buffers(m);
     if (m->sched) {
         ggml_backend_sched_free(m->sched);
     }
@@ -320,17 +362,29 @@ static void bsr_stft(const BSRModel * m, const BSRFFT & fft, const float * in, i
     });
 }
 
-// istft to planar [ch][hop*(frames-1)], matches torch.istft center=True without length
-static void bsr_istft(const BSRModel * m, const BSRFFT & fft, const float * spec, int frames, float * out) {
+// spec times one stem's mask (grouped like the graph output), then istft to planar [ch][hop*(frames-1)] like torch.istft center=True
+static void bsr_istft(BSRModel * m, const BSRFFT & fft, const float * spec, const float * mask, int frames, float * out) {
     const BSRConfig & c = m->cfg;
     int               N = c.n_fft, nb = c.n_bins, C = c.channels, hop = c.hop;
-    static thread_local std::vector<float> frame_tl;
-    std::vector<float> &                   frame = frame_tl;
+    std::vector<float> & frame = m->frame;
     frame.resize((size_t) frames * N * 2);
     bsr_parallel(frames, [&](int t0, int t1) {
         std::vector<std::complex<float>> z(N);
+        std::vector<float>               masked(c.n_feat);
         for (int t = t0; t < t1; t++) {
-            const float * s = spec + (size_t) t * c.n_feat;
+            const float * sp = spec + (size_t) t * c.n_feat;
+            const float * s  = masked.data();
+            for (const BSRGroup & G : m->groups) {
+                for (int j = 0; j < G.count; j++) {
+                    int           f  = G.feat_off + j * G.in;
+                    const float * mk = mask + (size_t) G.feat_off * frames + ((size_t) j * frames + t) * G.in;
+                    for (int k = 0; k < G.in; k += 2) {
+                        float ar = sp[f + k], ai = sp[f + k + 1], br = mk[k], bi = mk[k + 1];
+                        masked[f + k]     = ar * br - ai * bi;
+                        masked[f + k + 1] = ar * bi + ai * br;
+                    }
+                }
+            }
             for (int k = 0; k < nb; k++) {
                 bool                edge = k == 0 || k == N / 2;
                 std::complex<float> l(s[(k * C) * 2], edge ? 0.0f : s[(k * C) * 2 + 1]);
@@ -350,8 +404,9 @@ static void bsr_istft(const BSRModel * m, const BSRFFT & fft, const float * spec
             }
         }
     });
-    int                                    len = hop * (frames - 1), full = N + len;
-    static thread_local std::vector<float> env, acc;
+    int                  len = hop * (frames - 1), full = N + len;
+    std::vector<float> & env = m->env;
+    std::vector<float> & acc = m->acc;
     env.assign(full, 0.0f);
     acc.assign((size_t) full * 2, 0.0f);
     for (int t = 0; t < frames; t++) {
@@ -410,8 +465,8 @@ static ggml_tensor * bsr_transformer(ggml_context * ctx, const BSRConfig & c, co
     return ggml_add(ctx, x, h);
 }
 
-// runs the network on one chunk: spec frames x n_feat in, m->masked gets spec times mask, frames x n_feat per stem
-static bool bsr_run_masks(BSRModel * m, const float * spec, int T) {
+// runs the network on one chunk: spec frames x n_feat in, m->raw gets the masks, before_read runs once the gpu is done and raw is about to change
+template <typename Fn> static bool bsr_run_masks(BSRModel * m, const float * spec, int T, Fn before_read) {
     const BSRConfig & c  = m->cfg;
     int               F  = (int) c.bands.size(), dim = c.dim, n_stems = (int) c.stems.size();
     int               ng = (int) m->groups.size();
@@ -472,8 +527,9 @@ static bool bsr_run_masks(BSRModel * m, const float * spec, int T) {
         return false;
     }
 
-    std::vector<float> buf((size_t) c.n_feat * T);
-    std::vector<int>   p((std::max)(T, F));
+    size_t           need = (size_t) c.n_feat * T;
+    float *          buf  = m->grouped.get(m->backend, need);
+    std::vector<int> p((std::max)(T, F));
     for (int g = 0; g < ng; g++) {
         const BSRGroup & G = m->groups[g];
         for (int j = 0; j < G.count; j++) {
@@ -484,7 +540,7 @@ static bool bsr_run_masks(BSRModel * m, const float * spec, int T) {
             }
         }
     }
-    ggml_backend_tensor_set(x_in, buf.data(), 0, buf.size() * sizeof(float));
+    ggml_backend_tensor_set(x_in, buf, 0, need * sizeof(float));
     for (int i = 0; i < T; i++) {
         p[i] = i;
     }
@@ -493,42 +549,14 @@ static bool bsr_run_masks(BSRModel * m, const float * spec, int T) {
 
     ggml_backend_sched_graph_compute(m->sched, gf);
 
-    // reads stay on this thread since not every backend likes parallel gets, the reshuffle and complex multiply run in parallel
-    size_t need = (size_t) c.n_feat * T;
-    m->raw.resize(n_stems);
-    m->masked.resize(n_stems);
+    before_read();
+    float * raw = m->raw.get(m->backend, need * n_stems);
     for (int s = 0; s < n_stems; s++) {
-        m->raw[s].resize(need);
-        m->masked[s].resize(need);
-        size_t off = 0;
         for (int g = 0; g < ng; g++) {
             ggml_tensor * o = outs[s * ng + g];
-            ggml_backend_tensor_get(o, m->raw[s].data() + off, 0, ggml_nbytes(o));
-            off += ggml_nbytes(o) / sizeof(float);
+            ggml_backend_tensor_get(o, raw + need * s + (size_t) m->groups[g].feat_off * T, 0, ggml_nbytes(o));
         }
     }
-    bsr_parallel(n_stems * T, [&](int i0, int i1) {
-        for (int i = i0; i < i1; i++) {
-            int           s   = i / T, t = i % T;
-            const float * raw = m->raw[s].data();
-            const float * sp  = spec + (size_t) t * c.n_feat;
-            float *       dst = m->masked[s].data() + (size_t) t * c.n_feat;
-            size_t        off = 0;
-            for (int g = 0; g < ng; g++) {
-                const BSRGroup & G = m->groups[g];
-                for (int j = 0; j < G.count; j++) {
-                    int           f  = G.feat_off + j * G.in;
-                    const float * mk = raw + off + ((size_t) j * T + t) * G.in;
-                    for (int k = 0; k < G.in; k += 2) {
-                        float ar = sp[f + k], ai = sp[f + k + 1], br = mk[k], bi = mk[k + 1];
-                        dst[f + k]     = ar * br - ai * bi;
-                        dst[f + k + 1] = ar * bi + ai * br;
-                    }
-                }
-                off += (size_t) G.count * T * G.in;
-            }
-        }
-    });
 
     ggml_backend_sched_reset(m->sched);
     ggml_free(ctx);
@@ -540,29 +568,7 @@ static int bsr_chunk_len(const BSRModel * m) {
     return m->cfg.hop * (m->cfg.chunk_size / m->cfg.hop);
 }
 
-// one chunk: in planar [ch][len], out [stem][ch][len]
-static bool bsr_run_chunk(BSRModel * m, const BSRFFT & fft, const float * in, int len, float * out) {
-    const BSRConfig & c = m->cfg;
-    int               T = len / c.hop + 1;
-    std::vector<float> spec((size_t) T * c.n_feat);
-    bsr_stft(m, fft, in, len, T, spec.data());
-
-    if (!bsr_run_masks(m, spec.data(), T)) {
-        return false;
-    }
-    int                olen = c.hop * (T - 1);
-    std::vector<float> tmp((size_t) c.channels * olen);
-    for (size_t s = 0; s < c.stems.size(); s++) {
-        bsr_istft(m, fft, m->masked[s].data(), T, tmp.data());
-        for (int ch = 0; ch < c.channels; ch++) {
-            float * o = out + ((size_t) s * c.channels + ch) * len;
-            int     n = (std::min)(len, olen);
-            memcpy(o, tmp.data() + (size_t) ch * olen, n * sizeof(float));
-            std::fill(o + n, o + len, 0.0f);
-        }
-    }
-    return true;
-}
+#define BSR_QUIET 3e-5f  // under one step of 16 bit audio
 
 // full track at the model rate: mix planar [ch][L], out[stem] planar [ch][L], overlap 0 means the model default
 static bool bsr_separate_stems(BSRModel * m, const float * mix, int L, int overlap, std::vector<std::vector<float>> & out,
@@ -602,43 +608,89 @@ static bool bsr_separate_stems(BSRModel * m, const float * mix, int L, int overl
     fft.init(c.n_fft);
     std::vector<std::vector<float>> result(NS, std::vector<float>((size_t) CH * Lp, 0.0f));
     std::vector<float>              counter(Lp, 0.0f);
-    std::vector<float> part((size_t) CH * C), res((size_t) NS * CH * C);
-    int                total = (Lp + step - 1) / step, done = 0;
+    // a chunk that starts past the audio only covers padding
+    int off   = padded ? border : 0;
+    int total = (off + L + step - 1) / step, T = C / c.hop + 1;
+    m->part.resize((size_t) CH * C);
+    m->wave.resize((size_t) CH * C);
 
-    for (int i = 0; i < Lp; i += step) {
+    auto prepare = [&](int n) {
+        int   i = n * step, len = (std::min)(C, Lp - i);
+        bool  refl = len > C / 2 + 1;
+        float peak = 0.0f;
+        for (int ch = 0; ch < CH; ch++) {
+            const float * src = x.data() + (size_t) ch * Lp + i;
+            float *       dst = m->part.data() + (size_t) ch * C;
+            for (int k = 0; k < C; k++) {
+                dst[k] = k < len ? src[k] : (refl ? src[2 * (len - 1) - k] : 0.0f);
+                peak   = (std::max)(peak, fabsf(dst[k]));
+            }
+        }
+        if (peak < BSR_QUIET) {
+            return false;
+        }
+        m->spec[n % 3].resize((size_t) T * c.n_feat);
+        bsr_stft(m, fft, m->part.data(), C, T, m->spec[n % 3].data());
+        return true;
+    };
+    auto finish = [&](int n, bool loud) {
+        int  i = n * step, len = (std::min)(C, Lp - i);
+        bool first = i == 0, last = i + step >= Lp;
+        auto weight = [&](int k) {
+            return (first && k < fade) || (last && k >= C - fade) ? 1.0f : win[k];
+        };
+        for (int k = 0; k < len; k++) {
+            counter[i + k] += weight(k);
+        }
+        for (int s = 0; loud && s < NS; s++) {
+            const float * mask = m->raw.get(m->backend, 0) + (size_t) s * c.n_feat * T;
+            bsr_istft(m, fft, m->spec[n % 3].data(), mask, T, m->wave.data());
+            for (int ch = 0; ch < CH; ch++) {
+                const float * src = m->wave.data() + (size_t) ch * C;
+                float *       dst = result[s].data() + (size_t) ch * Lp + i;
+                for (int k = 0; k < len; k++) {
+                    dst[k] += src[k] * weight(k);
+                }
+            }
+        }
+    };
+
+    // the cpu readies the next chunk and finishes the last one while the gpu runs this one
+    Timer             t_all;
+    double            gpu_ms = 0.0;
+    std::future<void> post;
+    std::future<bool> next = std::async(std::launch::async, prepare, 0);
+    for (int n = 0; n < total; n++) {
         if (cancel && cancel(cancel_data)) {
             return false;
         }
-        int  len   = (std::min)(C, Lp - i);
-        bool refl  = len > C / 2 + 1;
-        for (int ch = 0; ch < CH; ch++) {
-            const float * src = x.data() + (size_t) ch * Lp + i;
-            float *       dst = part.data() + (size_t) ch * C;
-            for (int k = 0; k < C; k++) {
-                dst[k] = k < len ? src[k] : (refl ? src[2 * (len - 1) - k] : 0.0f);
+        bool loud = next.get();
+        if (n + 1 < total) {
+            next = std::async(std::launch::async, prepare, n + 1);
+        }
+        auto settle = [&]() {
+            if (post.valid()) {
+                post.get();
+            }
+        };
+        if (loud) {
+            Timer t;
+            if (!bsr_run_masks(m, m->spec[n % 3].data(), T, [&]() {
+                    gpu_ms += t.ms();
+                    settle();
+                })) {
+                return false;
             }
         }
-        if (!bsr_run_chunk(m, fft, part.data(), C, res.data())) {
-            return false;
-        }
-        bool first = i == 0, last = i + step >= Lp;
-        for (int k = 0; k < len; k++) {
-            float w = win[k];
-            if ((first && k < fade) || (last && k >= C - fade)) {
-                w = 1.0f;
-            }
-            counter[i + k] += w;
-            for (int s = 0; s < NS * CH; s++) {
-                result[s / CH][(size_t) (s % CH) * Lp + i + k] += res[(size_t) s * C + k] * w;
-            }
-        }
-        done++;
-        ace_progress("separate", done, total, label);
+        settle();
+        post = std::async(std::launch::async, finish, n, loud);
+        ace_progress("separate", n + 1, total, label);
     }
-    fprintf(stderr, "[BSR] %s: %d chunks, %.1fs of audio\n", c.name.c_str(), total, (double) L / c.sample_rate);
+    post.get();
+    fprintf(stderr, "[BSR] %s: %d chunks, %.1fs of audio in %.1fs (gpu %.1fs)\n", c.name.c_str(), total,
+            (double) L / c.sample_rate, t_all.ms() / 1000.0, gpu_ms / 1000.0);
 
     // stems are handed over one by one so the long buffers never exist twice
-    int off = padded ? border : 0;
     out.assign(NS, {});
     for (int s = 0; s < NS; s++) {
         out[s].resize((size_t) CH * L);
@@ -652,8 +704,7 @@ static bool bsr_separate_stems(BSRModel * m, const float * mix, int L, int overl
         }
         std::vector<float>().swap(result[s]);
     }
-    std::vector<std::vector<float>>().swap(m->raw);
-    std::vector<std::vector<float>>().swap(m->masked);
+    bsr_drop_buffers(m);
     return true;
 }
 
