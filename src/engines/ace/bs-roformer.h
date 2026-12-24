@@ -441,11 +441,13 @@ static ggml_tensor * bsr_transformer(ggml_context * ctx, ggml_cgraph * gf, const
     x = ggml_reshape_2d(ctx, x, c.dim, (int64_t) S * B);
 
     ggml_tensor * xn = bsr_norm(ctx, x, b.attn_norm);
-    ggml_tensor * qkv = ggml_mul_mat(ctx, b.qkv, xn);
-    // right behind the mul_mat so cuda can write both types in one go
-    ggml_tensor * half = ggml_cast(ctx, qkv, GGML_TYPE_F16);
-    ggml_build_forward_expand(gf, half);
-    auto          head = [&](ggml_tensor * src, int i, bool rope) {
+    // attention wants q in f32 and k, v in f16, on their own cuda never has to write k and v as f32
+    ggml_tensor * qw = ggml_mul_mat(ctx, ggml_view_2d(ctx, b.qkv, c.dim, inner, b.qkv->nb[1], 0), xn);
+    ggml_tensor * kv = ggml_mul_mat(ctx, ggml_view_2d(ctx, b.qkv, c.dim, 2 * inner, b.qkv->nb[1], inner * b.qkv->nb[1]), xn);
+    kv               = ggml_cast(ctx, kv, GGML_TYPE_F16);
+    ggml_build_forward_expand(gf, qw);
+    ggml_build_forward_expand(gf, kv);
+    auto head = [&](ggml_tensor * src, int i, bool rope) {
         ggml_tensor * t = ggml_view_4d(ctx, src, D, H, S, B, (size_t) D * src->nb[0], src->nb[1], src->nb[1] * S,
                                                 (size_t) i * inner * src->nb[0]);
         if (rope) {
@@ -453,9 +455,9 @@ static ggml_tensor * bsr_transformer(ggml_context * ctx, ggml_cgraph * gf, const
         }
         return ggml_permute(ctx, t, 0, 2, 1, 3);
     };
-    ggml_tensor * q = head(qkv, 0, true);
-    ggml_tensor * k = head(half, 1, true);
-    ggml_tensor * v = head(half, 2, false);
+    ggml_tensor * q = head(qw, 0, true);
+    ggml_tensor * k = head(kv, 0, true);
+    ggml_tensor * v = head(kv, 1, false);
 
     ggml_tensor * attn = ggml_flash_attn_ext(ctx, q, k, v, NULL, 1.0f / sqrtf((float) D), 0.0f, 0.0f);
     ggml_prec_set_acc(attn, GGML_PREC_F32);
@@ -489,6 +491,13 @@ template <typename Fn> static bool bsr_run_masks(BSRModel * m, const float * spe
     ggml_set_input(pos_t);
     ggml_set_input(pos_f);
 
+    // in the graph ahead of the math so each add sits right behind its mul_mat and can be fused
+    auto bias = [&](ggml_tensor * b, int64_t n, int count) {
+        b = ggml_reshape_3d(ctx, b, n, 1, count);
+        ggml_build_forward_expand(gf, b);
+        return b;
+    };
+
     ggml_tensor * x = NULL;
     for (int g = 0; g < ng; g++) {
         const BSRGroup & G  = m->groups[g];
@@ -496,7 +505,7 @@ template <typename Fn> static bool bsr_run_masks(BSRModel * m, const float * spe
                                            (size_t) G.in * T * sizeof(float), (size_t) G.feat_off * T * sizeof(float));
         v                   = ggml_mul(ctx, ggml_rms_norm(ctx, v, 1e-24f), ggml_reshape_3d(ctx, m->bs_gamma[g], G.in, 1, G.count));
         ggml_tensor * h     = ggml_mul_mat(ctx, m->bs_w[g], v);
-        h                   = ggml_add(ctx, h, ggml_reshape_3d(ctx, m->bs_b[g], dim, 1, G.count));
+        h                   = ggml_add(ctx, h, bias(m->bs_b[g], dim, G.count));
         x                   = x ? ggml_concat(ctx, x, h, 2) : h;
     }
 
@@ -515,9 +524,9 @@ template <typename Fn> static bool bsr_run_masks(BSRModel * m, const float * spe
             const BSRMask &  me = m->me[s][g];
             ggml_tensor *    xv = ggml_view_3d(ctx, x, dim, T, G.count, x->nb[1], x->nb[2], (size_t) G.first * x->nb[2]);
             ggml_tensor *    h  = ggml_mul_mat(ctx, me.w1, xv);
-            h                   = ggml_tanh(ctx, ggml_add(ctx, h, ggml_reshape_3d(ctx, me.b1, c.mlp_hidden, 1, G.count)));
+            h                   = ggml_tanh(ctx, ggml_add(ctx, h, bias(me.b1, c.mlp_hidden, G.count)));
             h                   = ggml_mul_mat(ctx, me.w2, h);
-            h                   = ggml_add(ctx, h, ggml_reshape_3d(ctx, me.b2, G.in * 2, 1, G.count));
+            h                   = ggml_add(ctx, h, bias(me.b2, G.in * 2, G.count));
             ggml_tensor * a     = ggml_view_3d(ctx, h, G.in, T, G.count, h->nb[1], h->nb[2], 0);
             ggml_tensor * gt    = ggml_view_3d(ctx, h, G.in, T, G.count, h->nb[1], h->nb[2], (size_t) G.in * sizeof(float));
             ggml_tensor * o     = ggml_mul(ctx, a, ggml_sigmoid(ctx, ggml_cont(ctx, gt)));

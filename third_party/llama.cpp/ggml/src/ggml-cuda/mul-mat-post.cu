@@ -18,14 +18,15 @@ template <int act> static __device__ __forceinline__ float mm_post_apply(const f
 }
 
 template <int act, typename T, typename D>
-static __global__ void mm_post_kernel(const T * t, const float * bias, const float * res, D * dst, const int total, const uint3 ncols) {
+static __global__ void mm_post_kernel(const T * t, const float * bias, const float * res, D * dst, const int total, const uint3 ncols, const uint3 nmat, const int bias_step) {
     const int idx = blockIdx.x*blockDim.x + threadIdx.x;
     if (idx >= total) {
         return;
     }
     float v = ggml_cuda_cast<float>(t[idx]);
     if (bias) {
-        v += bias[fastmodulo((uint32_t) idx, ncols)];
+        const int col = fastmodulo((uint32_t) idx, ncols);
+        v += bias[bias_step ? col + bias_step*(int) fastdiv((uint32_t) idx, nmat) : col];
     }
     v = mm_post_apply<act>(v);
     if (res) {
@@ -40,13 +41,15 @@ static void mm_post(ggml_backend_cuda_context & ctx, int act, const T * t, const
     const uint3   ncols = init_fastdiv_values((uint64_t) mm->ne[0]);
     const float * b     = bias ? (const float *) bias->data : nullptr;
     const float * r     = res ? (const float *) res->data : nullptr;
+    const uint3   nmat  = init_fastdiv_values((uint64_t) (mm->ne[0]*mm->ne[1]));
+    const int     step  = bias && bias->ne[2] > 1 ? (int) bias->ne[0] : 0;
     const int     grid  = (total + 255)/256;
     cudaStream_t  s     = ctx.stream();
     switch (act) {
-        case MM_POST_GELU_ERF: mm_post_kernel<MM_POST_GELU_ERF><<<grid, 256, 0, s>>>(t, b, r, dst, total, ncols); break;
-        case MM_POST_TANH:     mm_post_kernel<MM_POST_TANH    ><<<grid, 256, 0, s>>>(t, b, r, dst, total, ncols); break;
-        case MM_POST_SIGMOID:  mm_post_kernel<MM_POST_SIGMOID ><<<grid, 256, 0, s>>>(t, b, r, dst, total, ncols); break;
-        default:               mm_post_kernel<MM_POST_NONE    ><<<grid, 256, 0, s>>>(t, b, r, dst, total, ncols); break;
+        case MM_POST_GELU_ERF: mm_post_kernel<MM_POST_GELU_ERF><<<grid, 256, 0, s>>>(t, b, r, dst, total, ncols, nmat, step); break;
+        case MM_POST_TANH:     mm_post_kernel<MM_POST_TANH    ><<<grid, 256, 0, s>>>(t, b, r, dst, total, ncols, nmat, step); break;
+        case MM_POST_SIGMOID:  mm_post_kernel<MM_POST_SIGMOID ><<<grid, 256, 0, s>>>(t, b, r, dst, total, ncols, nmat, step); break;
+        default:               mm_post_kernel<MM_POST_NONE    ><<<grid, 256, 0, s>>>(t, b, r, dst, total, ncols, nmat, step); break;
     }
 }
 
@@ -63,9 +66,13 @@ static bool mm_post_plain(const ggml_tensor * t) {
     return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t);
 }
 
+// one bias row for everything, or one per matrix of a batched mul_mat
 static const ggml_tensor * mm_post_bias(const ggml_tensor * add, const ggml_tensor * x) {
     const ggml_tensor * b = add->src[0] == x ? add->src[1] : nullptr;
-    return b && mm_post_plain(b) && mm_post_plain(add) && b->ne[0] == x->ne[0] && ggml_nelements(b) == b->ne[0] ? b : nullptr;
+    if (!b || !mm_post_plain(b) || !mm_post_plain(add) || b->ne[0] != x->ne[0] || b->ne[1] != 1 || b->ne[3] != 1) {
+        return nullptr;
+    }
+    return b->ne[2] == 1 || (b->ne[2] == x->ne[2] && x->ne[3] == 1) ? b : nullptr;
 }
 
 static const ggml_tensor * mm_post_res(const ggml_tensor * add, const ggml_tensor * x) {
@@ -131,7 +138,9 @@ int ggml_cuda_try_fuse_mul_mat_post(ggml_backend_cuda_context * cuda_ctx, ggml_c
         if (cast->op == GGML_OP_CPY && cast->src[0] == mm && cast->type == GGML_TYPE_F16 && ggml_is_contiguous(cast) &&
                 ggml_are_same_shape(cast, mm)) {
             if (ggml_cuda_mul_mat_cublas_raw(ctx, mm->src[0], mm->src[1], mm, (half *) cast->data)) {
-                ggml_get_to_fp32_cuda(GGML_TYPE_F16)(cast->data, (float *) mm->data, ggml_nelements(mm), ctx.stream());
+                if (ggml_node_get_use_count(cgraph, i) > 1 || (mm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                    ggml_get_to_fp32_cuda(GGML_TYPE_F16)(cast->data, (float *) mm->data, ggml_nelements(mm), ctx.stream());
+                }
             } else {
                 ggml_get_to_fp16_cuda(GGML_TYPE_F32)(mm->data, (half *) cast->data, ggml_nelements(mm), ctx.stream());
             }

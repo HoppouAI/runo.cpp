@@ -416,6 +416,92 @@ static void rope_norm_cuda(const T *            x,
     }
 }
 
+template <bool forward>
+static __global__ void rope_table(float2 * table, const int npairs, const int npos, const int32_t * pos, const float freq_scale,
+                                  const float ext_factor, const float attn_factor, const rope_corr_dims corr_dims,
+                                  const float theta_scale, const float * freq_factors) {
+    const int idx = blockIdx.x*blockDim.x + threadIdx.x;
+    if (idx >= npairs*npos) {
+        return;
+    }
+    const int   iw          = 2*(idx % npairs);
+    const float theta_base  = pos[idx / npairs]*powf(theta_scale, iw/2.0f);
+    const float freq_factor = freq_factors ? freq_factors[iw/2] : 1.0f;
+    float2      cs;
+    rope_yarn<forward>(theta_base/freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor, cs.x, cs.y);
+    table[idx] = cs;
+}
+
+template <typename T2>
+static __global__ void rope_norm_tabled(const T2 * x, T2 * dst, const float2 * table, const int total, const int npairs, const int ne02,
+                                        const int s01, const int s02, const int s03, const int s1, const int s2, const int s3,
+                                        const uint3 dpairs, const uint3 d1, const uint3 d2) {
+    const int idx = blockIdx.x*blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const uint32_t row = fastdiv((uint32_t) idx, dpairs);
+    const uint32_t i0  = idx - row*npairs;
+    const uint32_t r2  = fastdiv(row, d1);
+    const uint32_t i1  = fastmodulo(row, d1);
+    const uint32_t i3  = fastdiv(r2, d2);
+    const uint32_t i2  = r2 - i3*ne02;
+    const T2       in  = x[i0 + i1*s01 + i2*s02 + i3*s03];
+    const float2   v   = make_float2(ggml_cuda_cast<float>(in.x), ggml_cuda_cast<float>(in.y));
+    const float2   cs  = table[i2*npairs + i0];
+    const float2   r   = make_float2(v.x*cs.x - v.y*cs.y, v.x*cs.y + v.y*cs.x);
+    if constexpr (std::is_same_v<T2, half2>) {
+        dst[i0 + i1*s1 + i2*s2 + i3*s3] = make_half2(r.x, r.y);
+    } else {
+        dst[i0 + i1*s1 + i2*s2 + i3*s3] = r;
+    }
+}
+
+// big ropes over many heads and batches: angles once per position, then one pair per thread, same bits as rope_norm
+template <bool forward>
+static bool rope_norm_try_table(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, const int32_t * pos, const int n_dims, const int n_offs,
+                                const float freq_scale, const float freq_base, const float ext_factor, const float attn_factor,
+                                const rope_corr_dims corr_dims, const float * freq_factors) {
+    const ggml_tensor * src    = dst->src[0];
+    const int64_t       npairs = src->ne[0]/2;
+    const int64_t       total  = ggml_nelements(src)/2;
+    const size_t        ts     = ggml_type_size(src->type);
+    if ((src->type != GGML_TYPE_F32 && src->type != GGML_TYPE_F16) || dst->type != src->type || n_offs != 0 || n_dims != src->ne[0] ||
+            total < 65536 || total > INT_MAX - 256 || src->ne[1]*src->ne[3] < 8) {
+        return false;
+    }
+    for (int d = 1; d < GGML_MAX_DIMS; d++) {
+        if (src->nb[d] % (2*ts) != 0 || dst->nb[d] % (2*ts) != 0) {
+            return false;
+        }
+    }
+    if ((uintptr_t) src->data % (2*ts) != 0 || (uintptr_t) dst->data % (2*ts) != 0) {
+        return false;
+    }
+    cudaStream_t                 stream = ctx.stream();
+    const int                    npos   = (int) src->ne[2];
+    ggml_cuda_pool_alloc<float2> table(ctx.pool(), npairs*npos);
+    rope_table<forward><<<(int) ((npairs*npos + 255)/256), 256, 0, stream>>>(
+        table.get(), (int) npairs, npos, pos, freq_scale, ext_factor, attn_factor, corr_dims, powf(freq_base, -2.0f/n_dims), freq_factors);
+
+    const uint3 dpairs = init_fastdiv_values((uint64_t) npairs);
+    const uint3 d1     = init_fastdiv_values((uint64_t) src->ne[1]);
+    const uint3 d2     = init_fastdiv_values((uint64_t) src->ne[2]);
+    const int   grid   = (int) ((total + 255)/256);
+    auto        launch = [&](auto * x, auto * d) {
+        const size_t p = 2*ts;
+        rope_norm_tabled<<<grid, 256, 0, stream>>>(x, d, table.get(), (int) total, (int) npairs, npos,
+            (int) (src->nb[1]/p), (int) (src->nb[2]/p), (int) (src->nb[3]/p), (int) (dst->nb[1]/p), (int) (dst->nb[2]/p), (int) (dst->nb[3]/p),
+            dpairs, d1, d2);
+    };
+    if (src->type == GGML_TYPE_F16) {
+        launch((const half2 *) src->data, (half2 *) dst->data);
+    } else {
+        launch((const float2 *) src->data, (float2 *) dst->data);
+    }
+    return true;
+}
+
 template <bool forward, typename T, typename D>
 static void rope_neox_cuda(const T *            x,
                            D *                  dst,
@@ -722,6 +808,10 @@ void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
             GGML_ABORT("fatal error");
         }
     } else {
+        if (set_rows == nullptr && rope_norm_try_table<forward>(ctx, dst, pos, n_dims, n_offs, freq_scale, freq_base, ext_factor,
+                                                                attn_factor, corr_dims, freq_factors)) {
+            return;
+        }
         if (src0->type == GGML_TYPE_F32 && dst_type == GGML_TYPE_F32) {
             rope_norm_cuda<forward, float, float>((const float *) src0_d, (float *) dst_d, ne00, ne01, ne02, s01, s02,
                                                   s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
