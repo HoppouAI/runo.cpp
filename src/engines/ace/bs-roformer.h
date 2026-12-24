@@ -433,36 +433,42 @@ static ggml_tensor * bsr_norm(ggml_context * ctx, ggml_tensor * x, ggml_tensor *
 }
 
 // one attention + ff layer on x [dim, S, B], sequences of S batched over B
-static ggml_tensor * bsr_transformer(ggml_context * ctx, const BSRConfig & c, const BSRBlock & b, ggml_tensor * x,
-                                     ggml_tensor * pos, int S, int B) {
+static ggml_tensor * bsr_transformer(ggml_context * ctx, ggml_cgraph * gf, const BSRConfig & c, const BSRBlock & b,
+                                     ggml_tensor * x, ggml_tensor * pos, int S, int B) {
     int D = c.dim_head, H = c.heads, inner = D * H;
 
-    ggml_tensor * xn  = bsr_norm(ctx, x, b.attn_norm);
+    // only attention cares about sequences, flat rows make every mul_mat one big one instead of hundreds
+    x = ggml_reshape_2d(ctx, x, c.dim, (int64_t) S * B);
+
+    ggml_tensor * xn = bsr_norm(ctx, x, b.attn_norm);
     ggml_tensor * qkv = ggml_mul_mat(ctx, b.qkv, xn);
-    auto          head = [&](int i, bool rope) {
-        ggml_tensor * t = ggml_view_4d(ctx, qkv, D, H, S, B, (size_t) D * sizeof(float), qkv->nb[1], qkv->nb[2],
-                                                (size_t) i * inner * sizeof(float));
+    // right behind the mul_mat so cuda can write both types in one go
+    ggml_tensor * half = ggml_cast(ctx, qkv, GGML_TYPE_F16);
+    ggml_build_forward_expand(gf, half);
+    auto          head = [&](ggml_tensor * src, int i, bool rope) {
+        ggml_tensor * t = ggml_view_4d(ctx, src, D, H, S, B, (size_t) D * src->nb[0], src->nb[1], src->nb[1] * S,
+                                                (size_t) i * inner * src->nb[0]);
         if (rope) {
             t = ggml_rope_ext(ctx, t, pos, NULL, D, 0, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
         }
         return ggml_permute(ctx, t, 0, 2, 1, 3);
     };
-    ggml_tensor * q = head(0, true);
-    ggml_tensor * k = ggml_cast(ctx, head(1, true), GGML_TYPE_F16);
-    ggml_tensor * v = ggml_cast(ctx, head(2, false), GGML_TYPE_F16);
+    ggml_tensor * q = head(qkv, 0, true);
+    ggml_tensor * k = head(half, 1, true);
+    ggml_tensor * v = head(half, 2, false);
 
     ggml_tensor * attn = ggml_flash_attn_ext(ctx, q, k, v, NULL, 1.0f / sqrtf((float) D), 0.0f, 0.0f);
     ggml_prec_set_acc(attn, GGML_PREC_F32);
 
     ggml_tensor * gates = ggml_sigmoid(ctx, ggml_add(ctx, ggml_mul_mat(ctx, b.gate, xn), b.gate_b));
     attn                = ggml_mul(ctx, attn, ggml_reshape_4d(ctx, gates, 1, H, S, B));
-    attn                = ggml_reshape_3d(ctx, attn, inner, S, B);
+    attn                = ggml_reshape_2d(ctx, attn, inner, (int64_t) S * B);
     x                   = ggml_add(ctx, x, ggml_mul_mat(ctx, b.out, attn));
 
     ggml_tensor * h = bsr_norm(ctx, x, b.ff_norm);
     h               = ggml_gelu_erf(ctx, ggml_add(ctx, ggml_mul_mat(ctx, b.ff_up, h), b.ff_up_b));
     h               = ggml_add(ctx, ggml_mul_mat(ctx, b.ff_down, h), b.ff_down_b);
-    return ggml_add(ctx, x, h);
+    return ggml_reshape_3d(ctx, ggml_add(ctx, x, h), c.dim, S, B);
 }
 
 // runs the network on one chunk: spec frames x n_feat in, m->raw gets the masks, before_read runs once the gpu is done and raw is about to change
@@ -495,9 +501,9 @@ template <typename Fn> static bool bsr_run_masks(BSRModel * m, const float * spe
     }
 
     for (int i = 0; i < c.depth; i++) {
-        x = bsr_transformer(ctx, c, m->time[i], x, pos_t, T, F);
+        x = bsr_transformer(ctx, gf, c, m->time[i], x, pos_t, T, F);
         x = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
-        x = bsr_transformer(ctx, c, m->freq[i], x, pos_f, F, T);
+        x = bsr_transformer(ctx, gf, c, m->freq[i], x, pos_f, F, T);
         x = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
     }
     x = bsr_norm(ctx, x, m->final_norm);
@@ -687,7 +693,7 @@ static bool bsr_separate_stems(BSRModel * m, const float * mix, int L, int overl
         ace_progress("separate", n + 1, total, label);
     }
     post.get();
-    fprintf(stderr, "[BSR] %s: %d chunks, %.1fs of audio in %.1fs (gpu %.1fs)\n", c.name.c_str(), total,
+    fprintf(stderr, "[BSR] %s: %d chunks, %.1fs of audio in %.2fs (gpu %.2fs)\n", c.name.c_str(), total,
             (double) L / c.sample_rate, t_all.ms() / 1000.0, gpu_ms / 1000.0);
 
     // stems are handed over one by one so the long buffers never exist twice
