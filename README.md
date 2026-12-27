@@ -48,14 +48,17 @@ An engine only starts when you give it models, so you can run just the one you w
 
 ## Download
 
-The [releases](https://github.com/HoppouAI/runo.cpp/releases) have ready made Vulkan builds, the same ones Runo's setup grabs.
+The [releases](https://github.com/HoppouAI/runo.cpp/releases) have ready made builds, the same ones Runo's setup grabs.
 
 | File | For |
 |---|---|
-| `runo-server-windows-vulkan.zip` | Windows 10 and 11, x64 |
-| `runo-server-linux-vulkan.tar.gz` | Linux x64 with glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35 and up) |
+| `runo-server-windows-vulkan.zip` | Windows 10 and 11, x64, any card |
+| `runo-server-linux-vulkan.tar.gz` | Linux x64, any card |
+| `runo-server-linux-cuda.tar.gz` | Linux x64 with an NVIDIA V100, RTX 20, RTX 30 or RTX 40 card and driver 525 or newer |
 
-Both need a GPU driver with Vulkan support and a CPU with AVX2. We only ship Vulkan because building CUDA for every card generation takes ages. If you want CUDA, build it yourself with the steps below.
+All of them need a CPU with AVX2, and the Linux ones need glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35 and up). The Vulkan ones need a GPU driver with Vulkan support.
+
+The CUDA build has the CUDA libraries packed in, so there is no toolkit to install, that is also why it is so much bigger. It is compiled for the V100 (sm_70) and the RTX 30 series (sm_86), and those are the cards we run it on. The RTX 20 and 40 series run the same code but we have not tried them. It does not work on the A100, H100 or RTX 50 series, use Vulkan there or build CUDA yourself with the steps below.
 
 ## Build
 
@@ -72,7 +75,7 @@ cmake --build build --target runo-server
 | `-DGGML_VULKAN=ON` | Vulkan build, can be on together with CUDA |
 | `-DCMAKE_CUDA_ARCHITECTURES=70` | V100 only build, compiles a lot faster |
 
-The server lands in `build/bin/runo-server`. On Windows, `scripts\build-cuda.cmd` and `scripts\build-vulkan.cmd` set up the compiler and build into `build-cuda` or `build-vulkan` in one go, and `scripts\build-cuda.cmd build-cuda 70` makes a V100 only build. On Linux there are `scripts/build-cuda.sh` and `scripts/build-vulkan.sh`.
+The server lands in `build/bin/runo-server`. On Windows, `scripts\build-cuda.cmd` and `scripts\build-vulkan.cmd` set up the compiler and build into `build-cuda` or `build-vulkan` in one go, and `scripts\build-cuda.cmd build-cuda 70` makes a V100 only build. On Linux there are `scripts/build-cuda.sh` and `scripts/build-vulkan.sh`, and `scripts/package-cuda.sh` makes the CUDA release archive.
 
 ### Nix
 

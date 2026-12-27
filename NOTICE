@@ -9,5 +9,6 @@ Parts of it come from other projects and keep their own licenses, copies are in 
 - src/engines/flash/acemusic and the loop patch applied in third_party/llama.cpp come from https://github.com/ACE-Music/ACE-Music-V1-Flash (Apache-2.0), see licenses/ACE-Music-V1-Flash-code.LICENSE. Parts of src/engines/flash/acemusic are adapted from acestep.cpp (MIT).
 - src/engines/flash/flash/lm.cpp is adapted from their src/cpp/tools/acemusic-lm.cpp, and src/engines/flash/flash/song.cpp ports their acemusic/lm and timeline code (Apache-2.0).
 - third_party/llama.cpp is llama.cpp and ggml (MIT), see third_party/llama.cpp/LICENSE.
+- The Linux CUDA download also carries libcudart, libcublas and libcublasLt from the NVIDIA CUDA Toolkit, unchanged and under NVIDIA's own license, see licenses/NVIDIA-CUDA.EULA.txt in that download.
 
 ACE Music v1 Flash is licensed under the ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved.
