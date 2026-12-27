@@ -86,9 +86,25 @@ const std::map<std::string, std::string> NAMES = {
     { "mlp.down_proj", "ffn_down" },   { "linear_attn.out_proj", "ssm_out" },
 };
 
-// llama.cpp fuses in_proj_qkv and in_proj_z into one weight, so their loras stack into one of twice the rank
+// peft calls layer 3's weights base_model.model.model.layers.3.mlp.up_proj.lora_A.weight, the trainer 3/mlp/up_proj/A
+void rename_peft(json & header) {
+    json out = json::object();
+    for (auto & [key, info] : header.items()) {
+        const size_t at = key.find("layers."), end = key.rfind(".lora_");
+        if (at == std::string::npos || end == std::string::npos || end < at + 7 || end + 6 >= key.size()) {
+            out[key] = info;
+            continue;
+        }
+        std::string name = key.substr(at + 7, end - at - 7);
+        for (char & c : name) c = c == '.' ? '/' : c;
+        out[name + "/" + key[end + 6]] = info;
+    }
+    header = std::move(out);
+}
+
+// llama.cpp fuses in_proj_qkv with in_proj_z and in_proj_b with in_proj_a, so their loras stack into one of twice the rank
 void fuse(const Matrix & a1, const Matrix & b1, const Matrix & a2, const Matrix & b2, Matrix & a, Matrix & b) {
-    if (a1.cols != a2.cols) throw std::runtime_error("in_proj_qkv and in_proj_z read different widths");
+    if (a1.cols != a2.cols) throw std::runtime_error("two loras that share a weight read different widths");
     a.rows = a1.rows + a2.rows;
     a.cols = a1.cols;
     a.v    = a1.v;
@@ -102,6 +118,7 @@ void fuse(const Matrix & a1, const Matrix & b1, const Matrix & a2, const Matrix 
 
 std::string write_gguf(const llama_model * model, const std::string & path) {
     SafeTensors st = read_safetensors(path);
+    rename_peft(st.header);
     double      rank = 0, alpha = 0;
     if (st.header.contains("__metadata__")) {
         const json & m = st.header["__metadata__"];
@@ -139,17 +156,20 @@ std::string write_gguf(const llama_model * model, const std::string & path) {
             const float  s = (float) ((alpha > 0 ? alpha : r) / r);
             for (float & v : b.v) v *= s;
         };
-        const bool qkv = modules.count("linear_attn.in_proj_qkv") > 0, z = modules.count("linear_attn.in_proj_z") > 0;
-        if (qkv != z) throw std::runtime_error("layer " + std::to_string(physical) + " needs loras on both in_proj_qkv and in_proj_z");
-        if (qkv) {
+        auto pair = [&](const std::string & first, const std::string & second, const std::string & weight) {
+            const bool one = modules.count("linear_attn." + first) > 0, two = modules.count("linear_attn." + second) > 0;
+            if (one != two) throw std::runtime_error("layer " + std::to_string(physical) + " needs loras on both " + first + " and " + second);
+            if (!one) return;
             Matrix a1, b1, a2, b2, a, b;
-            load("linear_attn.in_proj_qkv", a1, b1);
-            load("linear_attn.in_proj_z", a2, b2);
+            load("linear_attn." + first, a1, b1);
+            load("linear_attn." + second, a2, b2);
             fuse(a1, b1, a2, b2, a, b);
-            out.push_back({ prefix + "attn_qkv_gate.weight", { std::move(a), std::move(b) } });
-        }
+            out.push_back({ prefix + weight + ".weight", { std::move(a), std::move(b) } });
+        };
+        pair("in_proj_qkv", "in_proj_z", "attn_qkv_gate");
+        pair("in_proj_b", "in_proj_a", "ssm_beta_alpha");
         for (auto & [module, _] : modules) {
-            if (module == "linear_attn.in_proj_qkv" || module == "linear_attn.in_proj_z") continue;
+            if (module.rfind("linear_attn.in_proj_", 0) == 0) continue;
             auto name = NAMES.find(module);
             if (name == NAMES.end()) throw std::runtime_error("the lora targets " + module + ", which this engine cannot map");
             Matrix a, b;
