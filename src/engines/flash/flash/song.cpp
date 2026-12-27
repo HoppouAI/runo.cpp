@@ -890,6 +890,7 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
         music.insert(music.end(), req.suffix_tokens.begin(), req.suffix_tokens.end());
     };
 
+    std::string style_from;
     // sample one stage from prefix + ids, mirrors backend/cpp/lm.py
     auto sample = [&](uint64_t seed, int limit, std::string & reason, int & stop_id) {
         const std::string marker = stage == "plan" ? "</think>" : stage == "abc" ? "</abc>" : "";
@@ -998,6 +999,17 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
                 finished = true;
                 return false;
             }
+            // a kept caption replaces whatever comes next, so stop once the tempo is down
+            if (plan_live && given.count("caption") && !given.count("bpm")) {
+                auto fields = plan_fields(written);
+                if (fields.size() == 1 && fields[0].key == "bpm") {
+                    const size_t end = written.find('\n', fields[0].start);
+                    if (end != std::string::npos) {
+                        style_from = written.substr(0, end + 1);
+                        return false;
+                    }
+                }
+            }
             return true;
         };
         ReferenceHide hide;
@@ -1049,6 +1061,11 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
         std::string    reason;
         int            stop_id = -1;
         sample(seed, limit, reason, stop_id);
+        if (!style_from.empty()) {
+            ids = enc(style_from + caption_lock(given));
+            style_from.clear();
+            continue;
+        }
         if (stage == "plan") {
             if (stop_id == think_ && (ids.empty() || ids.back() != think_)) ids.push_back(think_);
             try {
