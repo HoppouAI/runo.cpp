@@ -24,8 +24,19 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
+
+// down and up halves for each weight they add to, dit-lora.h fills this
+struct DitLora {
+    std::map<const struct ggml_tensor *, std::pair<struct ggml_tensor *, struct ggml_tensor *>> parts;
+    struct ggml_context * ctx    = NULL;
+    ggml_backend_buffer_t buffer = NULL;
+    float                 scale  = 0.0f;
+    std::string           path;
+};
 
 struct DitLayer {
     struct ggml_tensor *norm1, *norm2, *gate, *up, *down;
@@ -73,6 +84,8 @@ struct Dit {
     struct ggml_tensor *  in_vocal = NULL;
     struct ggml_tensor *  in_value, *in_source, *in_mask, *in_marks, *in_codes, *in_prompt, *in_lyric, *in_time;
     struct ggml_tensor *  in_positions, *in_reverse, *velocity;
+
+    DitLora lora;
 
     double seconds_backbone;  // time spent in backbone evaluations since load
     int    evaluations;
@@ -254,18 +267,25 @@ static struct ggml_tensor * dit_norm(struct ggml_context * ctx,
 }
 
 // cublas accumulates f16 weights in f16 unless asked, FLASH_DIT_F32 asks
-static struct ggml_tensor * dit_mm(struct ggml_context * c, struct ggml_tensor * w, struct ggml_tensor * x) {
+static struct ggml_tensor * dit_mm(const Dit * m, struct ggml_context * c, struct ggml_tensor * w, struct ggml_tensor * x) {
     static const bool f32 = getenv("FLASH_DIT_F32") != nullptr;
     struct ggml_tensor * y = ggml_mul_mat(c, w, x);
     if (f32) ggml_prec_set_acc(y, GGML_PREC_F32);
-    return y;
+    const auto part = m->lora.parts.find(w);
+    if (part == m->lora.parts.end()) return y;
+    struct ggml_tensor * down = ggml_mul_mat(c, part->second.first, x);
+    ggml_prec_set_acc(down, GGML_PREC_F32);
+    struct ggml_tensor * up = ggml_mul_mat(c, part->second.second, down);
+    ggml_prec_set_acc(up, GGML_PREC_F32);
+    return ggml_add(c, y, ggml_scale(c, up, m->lora.scale));
 }
 
-static struct ggml_tensor * dit_linear(struct ggml_context * ctx,
+static struct ggml_tensor * dit_linear(const Dit *           m,
+                                       struct ggml_context * ctx,
                                        struct ggml_tensor *  weight,
                                        struct ggml_tensor *  bias,
                                        struct ggml_tensor *  x) {
-    return ggml_add(ctx, dit_mm(ctx, weight, x), bias);
+    return ggml_add(ctx, dit_mm(m, ctx, weight, x), bias);
 }
 
 // Both the native mixer and the audio refiner dispatch through ggml's backend-selected attention kernel.
@@ -286,12 +306,12 @@ static struct ggml_tensor * dit_attention(struct ggml_context * ctx,
                                           ggml_tensor ** query) {
     const int64_t        S = x->ne[1], D = t.head_dim;
     // The query projection also yields the output gate: per head, D query values then D gate values.
-    struct ggml_tensor * both = ggml_reshape_3d(ctx, dit_mm(ctx, l.q, x), 2 * D, t.heads, S);
+    struct ggml_tensor * both = ggml_reshape_3d(ctx, dit_mm(m, ctx, l.q, x), 2 * D, t.heads, S);
     struct ggml_tensor * q    = ggml_cont(ctx, ggml_view_3d(ctx, both, D, t.heads, S, both->nb[1], both->nb[2], 0));
     struct ggml_tensor * gate =
         ggml_cont(ctx, ggml_view_3d(ctx, both, D, t.heads, S, both->nb[1], both->nb[2], (size_t) D * both->nb[0]));
-    struct ggml_tensor * k = ggml_reshape_3d(ctx, dit_mm(ctx, l.k, x), D, t.kv_heads, S);
-    struct ggml_tensor * v = ggml_reshape_3d(ctx, dit_mm(ctx, l.v, x), D, t.kv_heads, S);
+    struct ggml_tensor * k = ggml_reshape_3d(ctx, dit_mm(m, ctx, l.k, x), D, t.kv_heads, S);
+    struct ggml_tensor * v = ggml_reshape_3d(ctx, dit_mm(m, ctx, l.v, x), D, t.kv_heads, S);
     q                      = dit_norm(ctx, q, l.q_norm, t.eps);
     k                      = dit_norm(ctx, k, l.k_norm, t.eps);
 
@@ -315,7 +335,7 @@ static struct ggml_tensor * dit_attention(struct ggml_context * ctx,
     auto * attn = dit_sdpa(ctx, q, k, v, mask);
     attn = ggml_reshape_2d(ctx, attn, D * t.heads, S);
     attn = ggml_mul(ctx, attn, ggml_sigmoid(ctx, ggml_reshape_2d(ctx, gate, D * t.heads, S)));
-    return dit_mm(ctx, l.o, attn);
+    return dit_mm(m, ctx, l.o, attn);
 }
 
 // Gated delta network: x [hidden, S] -> [hidden, S], causal in the order of x.
@@ -330,7 +350,7 @@ static struct ggml_tensor * dit_gdn(struct ggml_context * ctx,
     // Query, key and value channels pass a causal depthwise convolution and SiLU. The
     // convolution is a sum over its taps of the sequence, shifted in time, times that tap's
     // weight per channel; this needs no transposed copy of the sequence.
-    struct ggml_tensor * qkv      = dit_mm(ctx, l.qkv, x);  // [2 * key + value, S]
+    struct ggml_tensor * qkv      = dit_mm(m, ctx, l.qkv, x);  // [2 * key + value, S]
     const int64_t        channels = qkv->ne[0];
     struct ggml_tensor * padded   = ggml_pad_ext(ctx, qkv, 0, 0, t.taps - 1, 0, 0, 0, 0, 0);
     struct ggml_tensor * mixed    = NULL;
@@ -361,9 +381,9 @@ static struct ggml_tensor * dit_gdn(struct ggml_context * ctx,
     }
 
     // Per head and token: the log of the state's decay and the write strength.
-    struct ggml_tensor * decay = ggml_softplus(ctx, ggml_add(ctx, dit_mm(ctx, l.a, x), l.dt_bias));
+    struct ggml_tensor * decay = ggml_softplus(ctx, ggml_add(ctx, dit_mm(m, ctx, l.a, x), l.dt_bias));
     decay                      = ggml_reshape_4d(ctx, ggml_mul(ctx, decay, l.decay), 1, H, S, 1);
-    struct ggml_tensor * beta  = ggml_reshape_4d(ctx, ggml_sigmoid(ctx, dit_mm(ctx, l.b, x)), 1, H, S, 1);
+    struct ggml_tensor * beta  = ggml_reshape_4d(ctx, ggml_sigmoid(ctx, dit_mm(m, ctx, l.b, x)), 1, H, S, 1);
 
     // The result holds the S output rows followed by the final state; the op divides the
     // query by sqrt(D) itself.
@@ -372,9 +392,9 @@ static struct ggml_tensor * dit_gdn(struct ggml_context * ctx,
 
     // RMS norm per head, then the SiLU gate of a separate projection.
     out                       = ggml_mul(ctx, ggml_rms_norm(ctx, out, t.eps), l.gdn_norm);
-    struct ggml_tensor * gate = ggml_reshape_3d(ctx, dit_mm(ctx, l.z, x), D, H, S);
+    struct ggml_tensor * gate = ggml_reshape_3d(ctx, dit_mm(m, ctx, l.z, x), D, H, S);
     out                       = ggml_mul(ctx, out, ggml_silu(ctx, gate));
-    return dit_mm(ctx, l.out, ggml_reshape_2d(ctx, out, D * H, S));
+    return dit_mm(m, ctx, l.out, ggml_reshape_2d(ctx, out, D * H, S));
 }
 
 // Read the 16 fixed values for each audio row. The text and voice prefix bypasses this read.
@@ -424,16 +444,16 @@ static struct ggml_tensor * dit_tower(struct ggml_context * ctx,
         x      = ggml_add(ctx, x, update);
         normed = dit_norm(ctx, x, l.norm2, t.eps);
         struct ggml_tensor * inner =
-            ggml_swiglu_split(ctx, dit_mm(ctx, l.gate, normed), dit_mm(ctx, l.up, normed));
+            ggml_swiglu_split(ctx, dit_mm(m, ctx, l.gate, normed), dit_mm(m, ctx, l.up, normed));
         ggml_tensor * projected;
         if (scale_final_projection && i + 1 == t.layers.size()) {
             // Reduce the magnitude of the FP16 product by a power of two.
             // Restore its scale after the result is back in the graph's F32 tensor.
             constexpr float scale = 32.0f;
             inner                 = ggml_scale(ctx, inner, 1.0f / scale);
-            projected             = ggml_scale(ctx, dit_mm(ctx, l.down, inner), scale);
+            projected             = ggml_scale(ctx, dit_mm(m, ctx, l.down, inner), scale);
         } else {
-            projected = dit_mm(ctx, l.down, inner);
+            projected = dit_mm(m, ctx, l.down, inner);
         }
         x = ggml_add(ctx, x, projected);
     }
@@ -447,7 +467,7 @@ static std::vector<float> dit_encode_text_once(Dit *               m,
                                                const int32_t *     ids,
                                                int                 n,
                                                bool                scale_final_projection) {
-    std::vector<uint8_t>    memory(ggml_tensor_overhead() * 4096 + ggml_graph_overhead_custom(8192, false));
+    std::vector<uint8_t>    memory(ggml_tensor_overhead() * 8192 + ggml_graph_overhead_custom(8192, false));
     struct ggml_init_params params = { memory.size(), memory.data(), true };
     struct ggml_context *   ctx    = ggml_init(params);
 
@@ -523,7 +543,7 @@ static void dit_build(Dit * m, int prompt, int lyric, int audio) {
         ggml_backend_sched_reset(m->sched);
         ggml_free(m->graph_ctx);
     }
-    m->graph_memory.resize(ggml_tensor_overhead() * 4096 + ggml_graph_overhead_custom(8192, false));
+    m->graph_memory.resize(ggml_tensor_overhead() * 8192 + ggml_graph_overhead_custom(8192, false));
     struct ggml_init_params params = { m->graph_memory.size(), m->graph_memory.data(), true };
     struct ggml_context *   ctx    = ggml_init(params);
     const DitTower &        t      = m->backbone;
@@ -550,24 +570,24 @@ static void dit_build(Dit * m, int prompt, int lyric, int audio) {
 
     // Audio tokens: one projection of [noisy latent, source latent, mask, time mark] per
     // frame, plus the frame's music token.
-    struct ggml_tensor * target = dit_linear(ctx, m->target_w, m->target_b, m->in_value);
-    struct ggml_tensor * fixed  = dit_linear(ctx, m->src_w, m->src_b, m->in_source);
+    struct ggml_tensor * target = dit_linear(m, ctx, m->target_w, m->target_b, m->in_value);
+    struct ggml_tensor * fixed  = dit_linear(m, ctx, m->src_w, m->src_b, m->in_source);
     fixed                       = ggml_concat(ctx, fixed, ggml_get_rows(ctx, m->mask_embed, m->in_mask), 0);
     fixed                       = ggml_concat(ctx, fixed, ggml_get_rows(ctx, m->time_embed, m->in_marks), 0);
     struct ggml_tensor * frames =
-        ggml_add(ctx, dit_mm(ctx, m->in_target, target), dit_mm(ctx, m->in_static, fixed));
+        ggml_add(ctx, dit_mm(m, ctx, m->in_target, target), dit_mm(m, ctx, m->in_static, fixed));
     frames = ggml_add(ctx, frames, m->in_b);
-    frames = ggml_add(ctx, frames, dit_mm(ctx, m->music_proj, ggml_get_rows(ctx, m->music_embed, m->in_codes)));
+    frames = ggml_add(ctx, frames, dit_mm(m, ctx, m->music_proj, ggml_get_rows(ctx, m->music_embed, m->in_codes)));
 
     // The ODE time enters as one token: sinusoid -> linear -> SiLU -> linear.
-    struct ggml_tensor * time = ggml_silu(ctx, dit_linear(ctx, m->t0_w, m->t0_b, m->in_time));
-    time                      = dit_linear(ctx, m->t2_w, m->t2_b, time);
+    struct ggml_tensor * time = ggml_silu(ctx, dit_linear(m, ctx, m->t0_w, m->t0_b, m->in_time));
+    time                      = dit_linear(m, ctx, m->t2_w, m->t2_b, time);
 
-    struct ggml_tensor * sequence = dit_linear(ctx, m->prompt_w, m->prompt_b, m->in_prompt);
-    sequence                      = ggml_concat(ctx, sequence, dit_linear(ctx, m->lyric_w, m->lyric_b, m->in_lyric), 1);
+    struct ggml_tensor * sequence = dit_linear(m, ctx, m->prompt_w, m->prompt_b, m->in_prompt);
+    sequence                      = ggml_concat(ctx, sequence, dit_linear(m, ctx, m->lyric_w, m->lyric_b, m->in_lyric), 1);
     struct ggml_tensor * voice    = ggml_reshape_2d(ctx, m->null_vocal, t.hidden, 1);
     if (vocal) {
-        voice = ggml_scale(ctx, dit_mm(ctx, m->music_proj, ggml_get_rows(ctx, m->music_embed, m->in_vocal)), m->vocal_scale);
+        voice = ggml_scale(ctx, dit_mm(m, ctx, m->music_proj, ggml_get_rows(ctx, m->music_embed, m->in_vocal)), m->vocal_scale);
     }
     sequence                      = ggml_concat(ctx, sequence, voice, 1);
     sequence                      = ggml_concat(ctx, sequence, time, 1);
@@ -576,7 +596,7 @@ static void dit_build(Dit * m, int prompt, int lyric, int audio) {
     struct ggml_tensor * hidden = dit_tower(ctx, m, t, sequence, m->in_positions, NULL, m->in_reverse, false, total - audio);
     hidden                      = ggml_cont(
         ctx, ggml_view_2d(ctx, hidden, t.hidden, audio, hidden->nb[1], (size_t) (total - audio) * hidden->nb[1]));
-    m->velocity = dit_linear(ctx, m->flow_w, m->flow_b, dit_linear(ctx, m->out_w, m->out_b, hidden));
+    m->velocity = dit_linear(m, ctx, m->flow_w, m->flow_b, dit_linear(m, ctx, m->out_w, m->out_b, hidden));
     ggml_set_output(m->velocity);
 
     m->graph = ggml_new_graph_custom(ctx, 8192, false);
@@ -653,6 +673,9 @@ static void dit_free(Dit * m) {
         ggml_free(m->graph_ctx);
     }
     ggml_backend_sched_free(m->sched);
+    if (m->lora.buffer) ggml_backend_buffer_free(m->lora.buffer);
+    if (m->lora.ctx) ggml_free(m->lora.ctx);
+    m->lora = {};
     wctx_free(&m->weights);
     gf_close(&m->file);
     backend_release(m->backends.backend, m->backends.cpu_backend);

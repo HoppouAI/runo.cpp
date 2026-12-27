@@ -751,6 +751,7 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
             }
             const int  redo = std::min(overlap, req.redo);
             DitJob     job;
+            job.lora         = req.dit_lora;
             job.vocal_tokens = req.vocal_tokens;
             job.vocal_scale  = req.vocal_scale;
             job.music_tokens = slice;
@@ -841,6 +842,7 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
     auto render_whole = [&] {
         progress("render", 0, 1);
         DitJob job;
+        job.lora         = req.dit_lora;
         job.vocal_tokens = req.vocal_tokens;
         job.vocal_scale  = req.vocal_scale;
         job.music_tokens = music;
@@ -867,6 +869,7 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
         const int after = (int) std::min(req.suffix_tokens.size(), req.suffix_latent.size() / LATENT_DIM);
         const int ahead = std::min(after, WIN_CONTEXT), from = std::max(0, kept - WIN_CONTEXT);
         DitJob job;
+        job.lora         = req.dit_lora;
         job.vocal_tokens = req.vocal_tokens;
         job.vocal_scale  = req.vocal_scale;
         job.music_tokens.assign(music.begin() + from, music.end());
@@ -1290,6 +1293,7 @@ SongResult Engine::render_feed(const SongRequest & req, const SongCallbacks & cb
         const bool final = ended && end == available;
         const int  start = previous - overlap;
         DitJob     job;
+        job.lora         = req.dit_lora;
         job.vocal_tokens = req.vocal_tokens;
         job.vocal_scale  = req.vocal_scale;
         job.music_tokens.assign(music.begin() + start, music.begin() + end);

@@ -13,7 +13,13 @@ constexpr int FRAME_RATE        = 25;
 constexpr int SAMPLES_PER_FRAME = SAMPLE_RATE / FRAME_RATE;
 constexpr int LATENT_DIM        = 128;
 
+struct DitLoraPick {
+    std::string path;  // empty is off
+    float       scale = 0.0f;
+};
+
 struct DitJob {
+    DitLoraPick          lora;
     std::vector<int32_t> music_tokens;
     std::vector<int32_t> prompt_ids, lyric_ids;
     std::vector<float>   reference;  // [rows, 128]

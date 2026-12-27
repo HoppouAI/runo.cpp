@@ -1,4 +1,5 @@
 #include "flash/lora.h"
+#include "flash/safetensors.h"
 
 #include <ggml.h>
 #include <gguf.h>
@@ -20,16 +21,6 @@ namespace {
 
 using json = nlohmann::json;
 
-struct Matrix {
-    int64_t            rows = 0, cols = 0;
-    std::vector<float> v;
-};
-
-struct SafeTensors {
-    json              header;
-    std::vector<char> data;
-};
-
 std::string meta(const llama_model * model, const std::string & key) {
     char buf[256];
     return llama_model_meta_val_str(model, key.c_str(), buf, sizeof(buf)) >= 0 ? std::string(buf) : std::string();
@@ -38,46 +29,6 @@ std::string meta(const llama_model * model, const std::string & key) {
 int meta_int(const llama_model * model, const std::string & key) {
     const std::string v = meta(model, key);
     return v.empty() ? 0 : std::atoi(v.c_str());
-}
-
-SafeTensors read_safetensors(const std::string & path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("cannot open " + path);
-    uint64_t length = 0;
-    in.read((char *) &length, 8);
-    if (!in || length == 0 || length > (64u << 20)) throw std::runtime_error(path + " is not a safetensors file");
-    std::string head(length, '\0');
-    in.read(&head[0], (std::streamsize) length);
-    SafeTensors st;
-    st.header = json::parse(head, nullptr, false);
-    if (st.header.is_discarded() || !st.header.is_object()) throw std::runtime_error(path + " has a broken header");
-    const auto start = in.tellg();
-    in.seekg(0, std::ios::end);
-    st.data.resize((size_t) (in.tellg() - start));
-    in.seekg(start);
-    in.read(st.data.data(), (std::streamsize) st.data.size());
-    return st;
-}
-
-Matrix matrix(const SafeTensors & st, const std::string & name) {
-    if (!st.header.contains(name)) throw std::runtime_error("the lora has no " + name);
-    const json & info  = st.header[name];
-    const auto   shape = info["shape"].get<std::vector<int64_t>>();
-    const auto   at    = info["data_offsets"].get<std::vector<size_t>>();
-    const auto   dtype = info["dtype"].get<std::string>();
-    if (shape.size() != 2) throw std::runtime_error(name + " is not a matrix");
-    Matrix m;
-    m.rows = shape[0];
-    m.cols = shape[1];
-    m.v.resize((size_t) (m.rows * m.cols));
-    const char * src  = st.data.data() + at[0];
-    const size_t n    = m.v.size();
-    const size_t size = at[1] - at[0];
-    if (dtype == "F32" && size == n * 4) memcpy(m.v.data(), src, size);
-    else if (dtype == "F16" && size == n * 2) ggml_fp16_to_fp32_row((const ggml_fp16_t *) src, m.v.data(), (int64_t) n);
-    else if (dtype == "BF16" && size == n * 2) ggml_bf16_to_fp32_row((const ggml_bf16_t *) src, m.v.data(), (int64_t) n);
-    else throw std::runtime_error(name + " has an unsupported type " + dtype);
-    return m;
 }
 
 const std::map<std::string, std::string> NAMES = {
@@ -118,13 +69,9 @@ void fuse(const Matrix & a1, const Matrix & b1, const Matrix & a2, const Matrix 
 
 std::string write_gguf(const llama_model * model, const std::string & path) {
     SafeTensors st = read_safetensors(path);
+    if (is_dit_lora(st)) throw std::runtime_error(path + " is a lora for the dit, send it as dit_lora");
     rename_peft(st.header);
-    double      rank = 0, alpha = 0;
-    if (st.header.contains("__metadata__")) {
-        const json & m = st.header["__metadata__"];
-        if (m.contains("rank")) rank = std::stod(m["rank"].get<std::string>());
-        if (m.contains("alpha")) alpha = std::stod(m["alpha"].get<std::string>());
-    }
+    const LoraStrength strength = lora_strength(st, path);
     const std::string arch   = meta(model, "general.architecture");
     const int         start  = meta_int(model, arch + ".loop.start");
     const int         length = meta_int(model, arch + ".loop.length");
@@ -152,8 +99,7 @@ std::string write_gguf(const llama_model * model, const std::string & path) {
             a = matrix(st, key + "/A");
             b = matrix(st, key + "/B");
             if (a.rows != b.cols) throw std::runtime_error(key + " has mismatched A and B");
-            const double r = rank > 0 ? rank : (double) a.rows;
-            const float  s = (float) ((alpha > 0 ? alpha : r) / r);
+            const float s = (float) strength.scale(a.rows);
             for (float & v : b.v) v *= s;
         };
         auto pair = [&](const std::string & first, const std::string & second, const std::string & weight) {

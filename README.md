@@ -16,7 +16,7 @@ This is the engine behind [Runo](https://github.com/HoppouAI/Runo), our music ap
 
 | Engine | What it does | Video memory |
 |---|---|---|
-| **ACE Music v1 Flash** | Plans the whole song, writes a score, then writes the music tokens and renders them. Covers, remix, extend, describe a song from its audio, LoRAs on the composer, an optional hiss filter. | about 9 GB at 4 bit, 10 GB at 8 bit, 12 GB at 16 bit |
+| **ACE Music v1 Flash** | Plans the whole song, writes a score, then writes the music tokens and renders them. Covers, remix, extend, describe a song from its audio, LoRAs on the composer and on the DiT that renders the sound (`lora` and `dit_lora` in a request, both can run on the same song), an optional hiss filter. | about 9 GB at 4 bit, 10 GB at 8 bit, 12 GB at 16 bit |
 | **ACE-Step 1.5** | Text to music, the composer LM, repaint and covers, understand and align, and BS-RoFormer stem separation. | 6 GB and up |
 | **YuE2** | Writes a lead sheet and sings it. Comes with the SheetSage2 and SheetSage2-Refined transcribers, the YuE2 VAE and the audio tokenizers. | 8 GB for 3B, 10 GB or more for FTW 4.6B |
 | **Lyrics aligner** | Places each lyric line on a finished song, so lyrics can follow along while it plays. | small, fits next to the others |

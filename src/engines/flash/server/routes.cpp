@@ -301,14 +301,14 @@ struct LoraPick {
     float       scale = 0.0f;
 };
 
-// only plain file names inside the loras folder, with or without the extension
-LoraPick pick_lora(const State & st, const json & j) {
+// only plain names inside the loras folder, with or without the extension, key is lora for the lm or dit_lora for the dit
+LoraPick pick_lora(const State & st, const json & j, const std::string & key = "lora") {
     LoraPick p;
-    p.name = j.value("lora", std::string());
+    p.name = j.value(key, std::string());
     if (p.name.empty()) return p;
     if (st.loras.empty()) throw std::runtime_error("this server was started without --loras");
-    if (p.name.find_first_of("/\\") != std::string::npos || p.name.find("..") != std::string::npos) throw std::runtime_error("lora must be a file name in the loras folder");
-    for (const char * ext : { "", ".safetensors", ".gguf" }) {
+    if (p.name.find_first_of("/\\") != std::string::npos || p.name.find("..") != std::string::npos) throw std::runtime_error(key + " must be a file name in the loras folder");
+    for (const char * ext : { "", ".safetensors", ".gguf", "/adapter_model.safetensors" }) {
         const auto f = st.loras / (p.name + ext);
         if (std::filesystem::is_regular_file(f)) {
             p.path = f.string();
@@ -316,7 +316,13 @@ LoraPick pick_lora(const State & st, const json & j) {
         }
     }
     if (p.path.empty()) throw std::runtime_error("no lora named " + p.name + " in the loras folder");
-    p.scale = (float) std::clamp(j.value("lora_scale", 1.0), 0.0, 2.0);
+    p.scale = (float) std::clamp(j.value(key + "_scale", 1.0), 0.0, 2.0);
+    return p;
+}
+
+LoraPick pick_dit_lora(const State & st, const json & j, SongRequest & song) {
+    const LoraPick p = pick_lora(st, j, "dit_lora");
+    song.dit_lora    = { p.path, p.scale };
     return p;
 }
 
@@ -500,6 +506,7 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora, Outside out
         notes.push_back("this kind of song keeps flash's own renderer, yue2 only renders new songs and covers");
     }
     const bool via_yue2 = outside.on && req.render && !req.plan_only && req.music;
+    if (via_yue2 && !req.dit_lora.path.empty()) notes.push_back("yue2 renders this song, so the dit lora sits it out");
     SongCallbacks cb;
     cb.progress  = [&job](const std::string & stage, int done, int total) { job.set_progress(stage, done, total); };
     cb.cancelled = [&job] { return job.cancel.load(); };
@@ -616,6 +623,8 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora, Outside out
             { "precision", st.models.precision },
             { "lora", lora.name },
             { "lora_scale", lora.scale },
+            { "dit_lora", via_yue2 ? "" : std::filesystem::path(req.dit_lora.path).filename().string() },
+            { "dit_lora_scale", via_yue2 ? 0.0f : req.dit_lora.scale },
             { "renderer", via_yue2 ? "yue2" : "flash" },
         };
         std::string body;
@@ -695,6 +704,7 @@ void register_routes(runo::Routes & svr, State & st) {
         SongRequest song;
         try {
             song = parse_request(body);
+            pick_dit_lora(st, body, song);
         } catch (const std::exception & e) {
             return json_error(res, 400, e.what());
         }
@@ -750,13 +760,15 @@ void register_routes(runo::Routes & svr, State & st) {
         try {
             song    = parse_request(body);
             lora    = pick_lora(st, body);
+            pick_dit_lora(st, body, song);
             outside = parse_outside(body);
         } catch (const std::exception & e) {
             return json_error(res, 400, e.what());
         }
         auto job = st.jobs.create("synth");
-        // songs with the same lora and renderer run together and share the lm's decodes, low mode keeps them one at a time
-        const std::string group = st.mem.parallel > 1 && st.mem.mode != "low" ? "synth|" + lora.path + "|" + std::to_string(lora.scale) + (outside.on ? "|yue2" : "") : "";
+        // songs with the same loras and renderer run together and share the lm's decodes, low mode keeps them one at a time
+        const std::string loras = lora.path + "|" + std::to_string(lora.scale) + "|" + song.dit_lora.path + "|" + std::to_string(song.dit_lora.scale);
+        const std::string group = st.mem.parallel > 1 && st.mem.mode != "low" ? "synth|" + loras + (outside.on ? "|yue2" : "") : "";
         st.jobs.push(job, guarded(st, [&st, song, lora, outside](Job & jb) { run_song(st, jb, song, lora, outside); }, !group.empty()), group);
         res.set_content(json({ { "id", job->id } }).dump(), "application/json");
     });
@@ -995,12 +1007,14 @@ void register_routes(runo::Routes & svr, State & st) {
         if (!st.loras.empty()) {
             for (auto & e : std::filesystem::directory_iterator(st.loras, ec)) {
                 const auto ext = e.path().extension().string();
-                if (e.is_regular_file() && (ext == ".safetensors" || ext == ".gguf")) loras.push_back(e.path().filename().string());
+                const bool folder = e.is_directory() && std::filesystem::is_regular_file(e.path() / "adapter_model.safetensors");
+                if (folder || (e.is_regular_file() && (ext == ".safetensors" || ext == ".gguf"))) loras.push_back(e.path().filename().string());
             }
         }
         json j = {
             { "loras", loras },
             { "lora_runtime", !st.loras.empty() },
+            { "dit_lora", !st.loras.empty() },
             { "version", st.version },
             { "model", "ace-music-v1-flash" },
             { "device", st.audio.device() },

@@ -4,6 +4,7 @@
 #include "audio-decoder.h"
 #include "audio-projector.h"
 #include "dit-generate.h"
+#include "dit-lora.h"
 #include "hissyfilter.h"
 #include "ms2-encoder.h"
 #include "spec-encoder.h"
@@ -134,6 +135,8 @@ bool Audio::can_unload() const {
 void Audio::unload() {
     std::lock_guard<std::mutex> lock(d->mutex);
     if (!d->loaded || d->split) return;
+    // the encodings outlive the dit, ones made with a lora must not
+    if (!d->dit.lora.path.empty()) d->prompts.entries.clear(), d->lyrics.entries.clear();
     audio_decoder_free(&d->decoder);
     dit_free(&d->dit);
     d->dit.~Dit();
@@ -259,6 +262,14 @@ std::vector<float> Audio::denoise(const DitJob & job) {
     std::lock_guard<std::mutex> lock(d->mutex);
     std::string                 err;
     if (!d->ensure_locked(*this, &err)) throw std::runtime_error(err);
+    // the text towers can carry the lora too, so cached encodings go when it changes, also when the new one fails to load
+    auto forget = [&] { d->prompts.entries.clear(), d->lyrics.entries.clear(); };
+    try {
+        if (dit_use_lora(&d->dit, job.lora.path, job.lora.scale)) forget();
+    } catch (...) {
+        forget();
+        throw;
+    }
     DitRequest                  r;
     r.prompt       = encode_cached(&d->dit, d->dit.prompt, d->dit.prompt_embed, d->prompts, job.prompt_ids);
     r.lyric        = encode_cached(&d->dit, d->dit.lyric, d->dit.lyric_embed, d->lyrics, job.lyric_ids);
