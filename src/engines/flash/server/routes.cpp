@@ -11,6 +11,7 @@
 #include "../../../server/memory.h"
 #include "../../../server/routes.h"
 
+#include <gguf.h>
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
@@ -106,7 +107,7 @@ void json_error(httplib::Response & res, int code, const std::string & message) 
 
 struct Models {
     std::string lm, drafter, dit, decoder, precision;
-    int         loops = 2;
+    int         loops = 2, max_loops = 3;
 };
 
 std::string pick_lm(const std::filesystem::path & dir, const std::string & bits) {
@@ -300,6 +301,20 @@ struct LoraPick {
     std::string name, path;
     float       scale = 0.0f;
 };
+
+// how many times the lm runs its middle block for this song, fractions work, 0 is the --loop-depth one
+float pick_loops(const State & st, const json & j) {
+    if (!j.contains("loops") || j["loops"].is_null()) return 0.0f;
+    const float loops = j["loops"].is_number() ? j["loops"].get<float>() : -1.0f;
+    if (loops == 0.0f) return 0.0f;
+    if (!(loops >= 1.0f && loops <= (float) st.models.max_loops)) throw std::runtime_error("loops must be a number from 1 to " + std::to_string(st.models.max_loops));
+    return loops;
+}
+
+void use_lm(State & st, const LoraPick & lora, float loops) {
+    std::string err;
+    if (!st.lm.use_lora(lora.path, lora.scale, &err) || !st.lm.use_passes(loops, &err)) throw std::runtime_error(err);
+}
 
 // only plain names inside the loras folder, with or without the extension, key is lora for the lm or dit_lora for the dit
 LoraPick pick_lora(const State & st, const json & j, const std::string & key = "lora") {
@@ -571,7 +586,7 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora, Outside out
         }
         {
             std::lock_guard<std::mutex> lock(st.lora_mu);
-            if (!st.lm.use_lora(lora.path, lora.scale, &err)) throw std::runtime_error(err);
+            use_lm(st, lora, req.loops);
         }
         struct Seat {
             Lm & lm;
@@ -623,6 +638,7 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora, Outside out
             { "precision", st.models.precision },
             { "lora", lora.name },
             { "lora_scale", lora.scale },
+            { "loops", req.loops > 0.0f ? req.loops : (float) st.models.loops },
             { "dit_lora", via_yue2 ? "" : std::filesystem::path(req.dit_lora.path).filename().string() },
             { "dit_lora_scale", via_yue2 ? 0.0f : req.dit_lora.scale },
             { "renderer", via_yue2 ? "yue2" : "flash" },
@@ -758,16 +774,17 @@ void register_routes(runo::Routes & svr, State & st) {
         LoraPick    lora;
         Outside     outside;
         try {
-            song    = parse_request(body);
-            lora    = pick_lora(st, body);
+            song       = parse_request(body);
+            song.loops = pick_loops(st, body);
+            lora       = pick_lora(st, body);
             pick_dit_lora(st, body, song);
             outside = parse_outside(body);
         } catch (const std::exception & e) {
             return json_error(res, 400, e.what());
         }
         auto job = st.jobs.create("synth");
-        // songs with the same loras and renderer run together and share the lm's decodes, low mode keeps them one at a time
-        const std::string loras = lora.path + "|" + std::to_string(lora.scale) + "|" + song.dit_lora.path + "|" + std::to_string(song.dit_lora.scale);
+        // songs with the same loras, loops and renderer run together and share the lm's decodes, low mode keeps them one at a time
+        const std::string loras = std::to_string(song.loops) + "|" + lora.path + "|" + std::to_string(lora.scale) + "|" + song.dit_lora.path + "|" + std::to_string(song.dit_lora.scale);
         const std::string group = st.mem.parallel > 1 && st.mem.mode != "low" ? "synth|" + loras + (outside.on ? "|yue2" : "") : "";
         st.jobs.push(job, guarded(st, [&st, song, lora, outside](Job & jb) { run_song(st, jb, song, lora, outside); }, !group.empty()), group);
         res.set_content(json({ { "id", job->id } }).dump(), "application/json");
@@ -790,8 +807,7 @@ void register_routes(runo::Routes & svr, State & st) {
         auto job = st.jobs.create("raw");
         st.jobs.push(job, guarded(st, [&st, body, lora](Job & jb) {
             try {
-                std::string err;
-                if (!st.lm.use_lora(lora.path, lora.scale, &err)) throw std::runtime_error(err);
+                use_lm(st, lora, pick_loops(st, body));
                 const int first = st.lm.token_id("<|00000|>"), last = st.lm.token_id("<|32767|>");
                 const int eos = st.lm.token_id("<|endoftext|>"), end = st.lm.token_id("<|im_end|>");
                 const std::string mode = body.value("mode", std::string("text"));
@@ -852,8 +868,7 @@ void register_routes(runo::Routes & svr, State & st) {
         auto job = st.jobs.create("describe");
         st.jobs.push(job, guarded(st, [&st, dr, lora](Job & jb) {
             try {
-                std::string err;
-                if (!st.lm.use_lora(lora.path, lora.scale, &err)) throw std::runtime_error(err);
+                use_lm(st, lora, 0.0f);
                 DescribeResult out = describe(st.lm, dr, [&jb](const std::string & stage, int done, int total) { jb.set_progress(stage, done, total); }, [&jb] { return jb.cancel.load(); });
                 json meta  = json::object();
                 for (auto & [k, v] : out.metadata) meta[k] = v;
@@ -881,8 +896,7 @@ void register_routes(runo::Routes & svr, State & st) {
         auto job = st.jobs.create("score");
         st.jobs.push(job, guarded(st, [&st, body, lora](Job & jb) {
             try {
-                std::string err;
-                if (!st.lm.use_lora(lora.path, lora.scale, &err)) throw std::runtime_error(err);
+                use_lm(st, lora, pick_loops(st, body));
                 const int        first = st.lm.token_id("<|00000|>"), last = st.lm.token_id("<|32767|>");
                 std::vector<int> codes;
                 for (auto & v : body["codes"]) codes.push_back(first + std::clamp(v.get<int>(), 0, 32767));
@@ -1037,6 +1051,7 @@ void register_routes(runo::Routes & svr, State & st) {
             { "audiotok", st.audiotok.available() && st.audio.has_projector() },
             { "audiotok_version", st.audiotok.version() },
             { "loops", st.models.loops },
+            { "max_loops", st.models.max_loops },
             { "max_batch", 1 },
             { "parallel", st.mem.mode == "low" ? 1 : st.mem.parallel },
             { "yue2_renderer", (bool) runo::yue2_renderer() },
@@ -1105,6 +1120,11 @@ int start(int argc, char ** argv, runo::Routes & svr) {
         return 1;
     }
     st.models.loops = std::atoi(depth.c_str());
+    if (gguf_context * meta = gguf_init_from_file(st.models.lm.c_str(), { true, nullptr })) {
+        const auto key = gguf_find_key(meta, "qwen35.loop.depth");
+        if (key >= 0) st.models.max_loops = (int) gguf_get_val_u32(meta, key);
+        gguf_free(meta);
+    }
     // the patched llama reads this at load for the lm and the drafter taps
 #ifdef _WIN32
     _putenv_s("ACEMUSIC_LOOP_DEPTH", depth.c_str());

@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <stdexcept>
 #include "models.h"
@@ -196,18 +198,37 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     // looped core: the write vector of the first visit, added again at every later visit
     ggml_tensor * loop_write = nullptr;
 
+    // 1.5 passes means the coda reads a point halfway between what pass 1 and pass 2 gave
+    int           visits   = model.loop_visits;
+    float         loop_mix = 1.0f;
+    ggml_tensor * loop_before = nullptr;
+    if (model.loop_depth > 0 && cparams.loop_passes > 0.0f) {
+        const float passes = std::clamp(cparams.loop_passes, 1.0f, (float) model.loop_depth);
+        visits             = (int) std::ceil(passes);
+        loop_mix           = passes - (float) (visits - 1);
+    }
+
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
     for (int il = 0; il < n_layer; ++il) {
         // what a draft model reads as this layer's input is the previous layer's output,
         // before the loop boundary
         // Keep separate physical cache slots for every visit. The suffix stays at
         // the GGUF slots it was loaded into, even if some core visits are skipped.
-        const int active_end = model.loop_start + model.loop_length * model.loop_visits;
+        const int active_end = model.loop_start + model.loop_length * visits;
         const int stored_end = model.loop_start + model.loop_length * model.loop_depth;
         if (il >= active_end && il < stored_end) {
             continue;
         }
-        const int logical_layer = il < stored_end ? il : il - (stored_end - active_end);
+        if (loop_mix < 1.0f && visits > 1 && il == (int) (model.loop_start + model.loop_length * (visits - 1))) {
+            loop_before = inpL;
+        }
+        if (loop_before && il == stored_end) {
+            inpL = ggml_add(ctx0, ggml_scale(ctx0, loop_before, 1.0f - loop_mix), ggml_scale(ctx0, inpL, loop_mix));
+            cb(inpL, "loop_mix", il);
+        }
+        // numbered as if the loaded depth ran, the drafter picked its taps from that
+        const int loaded_end = model.loop_start + model.loop_length * model.loop_visits;
+        const int logical_layer = il < stored_end ? il : il - (stored_end - loaded_end);
         res->t_layer_inp[logical_layer] = inpL;
 
         if (model.loop_depth > 0 && il >= (int) model.loop_start &&

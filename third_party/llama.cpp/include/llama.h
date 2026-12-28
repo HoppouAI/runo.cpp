@@ -1202,6 +1202,9 @@ extern "C" {
     // count 0 restores the whole vocabulary. The head's rows outside the range are not read.
     LLAMA_API void llama_set_output_range(struct llama_context * ctx, int32_t first, int32_t count);
 
+    // trips through a looped core, 1.5 lands between 1 and 2, 0 keeps the loaded count, clear the memory after a change
+    LLAMA_API void llama_set_loop_passes(struct llama_context * ctx, float passes);
+
     // queries of seq from q0 on cannot see the keys of [p0, p1) within width of p0 + (query - q0) * rate, width 0 is off
     LLAMA_API void llama_hide_span_set(int32_t seq, int32_t p0, int32_t p1, int32_t q0, float rate, int32_t width);
     LLAMA_API int64_t llama_hide_span_cells(void);  // mask cells hidden so far, for logs

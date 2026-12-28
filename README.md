@@ -111,6 +111,10 @@ runo-server --port 8085 --backend auto \
 
 Options that start with an engine name go to that engine. `--flash-loop-depth 3` reaches Flash as `--loop-depth 3`, `--yue2-kv-type q8_0` reaches YuE2 as `--kv-type q8_0`.
 
+A Flash song can also pick its own loops with `loops` in the request, any number from 1 to 3, no restart needed. Fractions mix the last two passes, so 1.5 sits between 1 and 2 and takes as long as 2. Leave it out and the song uses `--flash-loop-depth`, which is 2.
+
+Composer LoRAs get mixed into the weights when a song asks for one, so songs with a LoRA write as fast as songs without. Changing the LoRA or its strength takes a few seconds. 4 bit still runs them next to the weights, and `--flash-no-lora-blend` turns the mixing off.
+
 | Option | What it does |
 |---|---|
 | `--host`, `--port` | Where the server listens, default `127.0.0.1:8085` |

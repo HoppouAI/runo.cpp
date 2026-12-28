@@ -80,6 +80,7 @@ class Lm {
     int              guide_lanes() const;  // how many negative lanes fit next to the prompt
     int              context() const;      // tokens one lane holds
     bool             use_lora(const std::string & path, float scale, std::string * err);  // empty path or scale 0 turns it off
+    bool             use_passes(float passes, std::string * err);  // trips through the loop, can be a fraction, 0 is what it loaded with
     int              slots() const;
     int              take_slot();          // waits for a free one
     void             give_slot(int slot);

@@ -46,6 +46,7 @@ struct SongRequest {
     std::vector<int32_t> vocal_tokens;  // experiment: a voice clip's music tokens for the dit's vocal slot
     float       vocal_scale = 1.0f;
     DitLoraPick dit_lora;
+    float       loops = 0.0f;  // trips through the lm's middle block, 0 is what the server started with
     std::vector<float> init_latent;  // [frames, 128] the dit starts from this plus noise instead of pure noise
     float       init_noise = 1.0f;   // how much noise goes on top, 1 ignores the init
     std::vector<int>   prefix_tokens;  // music tokens of a song to continue, the lm writes on from them

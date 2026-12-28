@@ -40,6 +40,7 @@ struct llama_cparams {
     // output head restricted to the token rows [out_first, out_first + out_count); 0 = whole vocabulary
     int32_t out_first = 0;
     int32_t out_count = 0;
+    float loop_passes = 0.0f; // trips through a looped core, can be a fraction, 0 = what the model loaded with
     bool offload_kqv;
     bool flash_attn;
     bool auto_fa;

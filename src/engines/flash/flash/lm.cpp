@@ -131,6 +131,7 @@ struct Lm::Impl {
     std::string              lora_path;
     float                    lora_scale = 0.0f;
     bool                     lora_on    = false;
+    float                    passes     = 0.0f;
     Blend                    blend;
     common_init_result_ptr             target;
     common_speculative_init_result_ptr drafter;
@@ -1170,6 +1171,7 @@ bool Lm::Impl::load_weights(std::string * err) {
     d->drafter_path = d->speculative ? drafter_path : "";
     if (d->speculative) d->markov_open(drafter_path);
     d->reset_all();
+    llama_set_loop_passes(d->context, d->passes);
     if (n_slots > 1) fprintf(stderr, "[LM] %d songs can sample together\n", n_slots);
     char desc[128];
     llama_model_desc(d->model, desc, sizeof(desc));
@@ -1268,6 +1270,17 @@ long long Lm::hidden_cells() {
     const long long total = llama_hide_span_cells(), fresh = total - d->hide_cells;
     d->hide_cells         = total;
     return fresh;
+}
+
+bool Lm::use_passes(float passes, std::string * err) {
+    if (passes == d->passes) return true;
+    d->passes = passes;
+    if (!ensure(err)) return false;
+    std::lock_guard<std::mutex> hold(d->ctx_mu);
+    llama_synchronize(d->context);
+    llama_set_loop_passes(d->context, passes);
+    for (Slot & slot : d->slots) slot.exact = false;
+    return true;
 }
 
 bool Lm::use_lora(const std::string & path, float scale, std::string * err) {

@@ -1442,6 +1442,13 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
     }
 }
 
+void llama_context::set_loop_passes(float passes) {
+    if (cparams.loop_passes != passes) {
+        cparams.loop_passes = passes;
+        sched_need_reserve  = true;
+    }
+}
+
 void llama_context::set_output_range(int32_t first, int32_t count) {
     if (cparams.out_first != first || cparams.out_count != count) {
         cparams.out_first  = first;
@@ -4747,6 +4754,10 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
 
 bool llama_supports_embd_row(const llama_context * ctx) {
     return ctx->supports_embd_row();
+}
+
+void llama_set_loop_passes(llama_context * ctx, float passes) {
+    ctx->set_loop_passes(passes);
 }
 
 void llama_set_output_range(llama_context * ctx, int32_t first, int32_t count) {

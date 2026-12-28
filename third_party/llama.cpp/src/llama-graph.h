@@ -972,6 +972,7 @@ struct llm_graph_params {
             cparams.causal_attn             == other.cparams.causal_attn             &&
             cparams.out_first               == other.cparams.out_first               &&
             cparams.out_count               == other.cparams.out_count               &&
+            cparams.loop_passes             == other.cparams.loop_passes             &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
