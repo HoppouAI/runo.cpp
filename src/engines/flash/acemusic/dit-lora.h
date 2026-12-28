@@ -66,7 +66,7 @@ static void dit_lora_free(Dit * m) {
 static void dit_lora_load(Dit * m, const std::string & path) {
     dit_lora_free(m);
     const flash::SafeTensors st = flash::read_safetensors(path);
-    if (!flash::is_dit_lora(st)) throw std::runtime_error(path + " is not a lora for the flash dit, send language model loras as lora");
+    if (flash::lora_for(st) == flash::LoraFor::lm) throw std::runtime_error(path + " is not a lora for the flash dit, send language model loras as lora");
     const flash::LoraStrength strength = flash::lora_strength(st, path);
 
     struct Names {
@@ -78,6 +78,12 @@ static void dit_lora_load(Dit * m, const std::string & path) {
         if (key.find("dora_scale") != std::string::npos || key.find("lora_magnitude") != std::string::npos) throw std::runtime_error("dora adapters do not work on the flash dit, only plain loras");
         if (key.find(".lokr_") != std::string::npos || key.find(".hada_") != std::string::npos) throw std::runtime_error("lokr and loha adapters do not work on the flash dit, only plain loras");
         bool found = false;
+        // our own trainer writes 3/mlp/up_proj/A
+        if (isdigit((unsigned char) key[0]) && key.size() > 2 && key[key.size() - 2] == '/' && (key.back() == 'A' || key.back() == 'B')) {
+            std::string module = "layers." + key.substr(0, key.size() - 2);
+            for (char & c : module) c = c == '/' ? '.' : c;
+            (key.back() == 'A' ? modules[module].a : modules[module].b) = key, found = true;
+        }
         for (const char * mark : { ".lora_A.", ".lora_down.", ".lora.down." }) {
             const size_t end = key.find(mark);
             if (end != std::string::npos) modules[key.substr(0, end)].a = key, found = true;

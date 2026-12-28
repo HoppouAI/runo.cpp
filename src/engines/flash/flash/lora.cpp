@@ -69,7 +69,7 @@ void fuse(const Matrix & a1, const Matrix & b1, const Matrix & a2, const Matrix 
 
 std::string write_gguf(const llama_model * model, const std::string & path) {
     SafeTensors st = read_safetensors(path);
-    if (is_dit_lora(st)) throw std::runtime_error(path + " is a lora for the dit, send it as dit_lora");
+    if (lora_for(st) == LoraFor::dit) throw std::runtime_error(path + " is a lora for the dit, send it as dit_lora");
     rename_peft(st.header);
     const LoraStrength strength = lora_strength(st, path);
     const std::string arch   = meta(model, "general.architecture");

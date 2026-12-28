@@ -96,11 +96,22 @@ inline LoraStrength lora_strength(const SafeTensors & st, const std::string & pa
     return s;
 }
 
-// dit weights live under transformer.layers, the lm has no such level
-inline bool is_dit_lora(const SafeTensors & st) {
-    for (auto & [key, _] : st.header.items())
-        if (key.find("transformer.layers.") != std::string::npos) return true;
-    return st.header.contains("__metadata__") && st.header["__metadata__"].value("target", std::string()) == "dit";
+enum class LoraFor { unknown, lm, dit };
+
+// the lm and the dit have the same layers in the same sizes, so a file with plain layer names stays unknown
+inline LoraFor lora_for(const SafeTensors & st) {
+    if (st.header.contains("__metadata__")) {
+        const nlohmann::json & m      = st.header["__metadata__"];
+        const std::string      target = m.value("target", std::string()), base = m.value("base", std::string());
+        if (target == "dit") return LoraFor::dit;
+        if (target == "lm" || (base.size() > 3 && base.compare(base.size() - 3, 3, " lm") == 0)) return LoraFor::lm;
+    }
+    for (auto & [key, _] : st.header.items()) {
+        for (const char * part : { "transformer.layers.", "prompt_encoder.", "lyrics_encoder.", "flow_head", "t_embed.", "proj_in.", "ace_music_token_proj" })
+            if (key.find(part) != std::string::npos) return LoraFor::dit;
+        if (key.find("language_model.layers.") != std::string::npos) return LoraFor::lm;
+    }
+    return LoraFor::unknown;
 }
 
 }  // namespace flash
