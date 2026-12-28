@@ -872,11 +872,17 @@ void register_routes(runo::Routes & svr, State & st) {
     svr.Post("/score", [&st](const httplib::Request & req, httplib::Response & res) {
         json body = json::parse(req.body, nullptr, false);
         if (body.is_discarded() || !body.contains("prompts") || !body.contains("codes")) return json_error(res, 400, "prompts and codes are required");
+        LoraPick lora;
+        try {
+            lora = pick_lora(st, body);
+        } catch (const std::exception & e) {
+            return json_error(res, 400, e.what());
+        }
         auto job = st.jobs.create("score");
-        st.jobs.push(job, guarded(st, [&st, body](Job & jb) {
+        st.jobs.push(job, guarded(st, [&st, body, lora](Job & jb) {
             try {
                 std::string err;
-                if (!st.lm.use_lora("", 0.0f, &err)) throw std::runtime_error(err);
+                if (!st.lm.use_lora(lora.path, lora.scale, &err)) throw std::runtime_error(err);
                 const int        first = st.lm.token_id("<|00000|>"), last = st.lm.token_id("<|32767|>");
                 std::vector<int> codes;
                 for (auto & v : body["codes"]) codes.push_back(first + std::clamp(v.get<int>(), 0, 32767));
@@ -888,7 +894,8 @@ void register_routes(runo::Routes & svr, State & st) {
                     const std::vector<float> lp = st.lm.score(ids, from, first, last, [&jb] { return jb.cancel.load(); });
                     double sum = 0;
                     for (float v : lp) sum += v;
-                    scores.push_back(lp.empty() ? 0.0 : sum / (double) lp.size());
+                    if (body.value("each", false)) scores.push_back(lp);
+                    else scores.push_back(lp.empty() ? 0.0 : sum / (double) lp.size());
                 }
                 jb.finish(json({ { "scores", scores } }).dump(), "application/json");
             } catch (const std::exception & e) {
@@ -1068,7 +1075,7 @@ int start(int argc, char ** argv, runo::Routes & svr) {
     if (flag(argc, argv, "--help") || arg(argc, argv, "--models").empty()) {
         fprintf(stderr,
                 "flash-server: ACE Music v1 Flash over HTTP\n\n"
-                "Usage: flash-server --models <gguf dir> [--bits 16|8|4] [--lm <file in the dir>] [--loras <dir>] [--loop-depth 1|2|3] [--no-drafter] [--lm-gpu-layers 999] [--audiotok-gpu-layers 999] [--audiotok-keep] [--context 24576] [--memory keep|fit|low] [--idle-unload <sec>] [--prewarm] [--parallel 2] [--device CUDA0] [--helper-device CUDA1] [--decoder-device CUDA1] [--host 127.0.0.1] [--port 8095]\n\n"
+                "Usage: flash-server --models <gguf dir> [--bits 16|8|4] [--lm <file in the dir>] [--loras <dir>] [--loop-depth 1|2|3] [--no-drafter] [--no-lora-blend] [--lm-gpu-layers 999] [--audiotok-gpu-layers 999] [--audiotok-keep] [--context 24576] [--memory keep|fit|low] [--idle-unload <sec>] [--prewarm] [--parallel 2] [--device CUDA0] [--helper-device CUDA1] [--decoder-device CUDA1] [--host 127.0.0.1] [--port 8095]\n\n"
                 "Based on ACE Music v1 Flash, https://acemusic.ai\n");
         return flag(argc, argv, "--help") ? 0 : 1;
     }
@@ -1115,6 +1122,7 @@ int start(int argc, char ** argv, runo::Routes & svr) {
     lo.device                   = lm_dev;
     if (lo.device == "CPU" || lo.device == "cpu") lo.device.clear();
     lo.threads = std::atoi(arg(argc, argv, "--threads", "-1").c_str());
+    lo.blend   = !flag(argc, argv, "--no-lora-blend");
     lo.batch   = std::atoi(arg(argc, argv, "--batch", "512").c_str());
     // 0 keeps the lm in system ram so a small card only holds the dit and decoder
     lo.gpu_layers = std::atoi(arg(argc, argv, "--lm-gpu-layers", "999").c_str());

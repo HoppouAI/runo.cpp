@@ -67,7 +67,9 @@ void fuse(const Matrix & a1, const Matrix & b1, const Matrix & a2, const Matrix 
     for (int64_t r = 0; r < b2.rows; r++) memcpy(&b.v[(size_t) ((b1.rows + r) * b.cols + b1.cols)], &b2.v[(size_t) (r * b2.cols)], (size_t) b2.cols * 4);
 }
 
-std::string write_gguf(const llama_model * model, const std::string & path) {
+}  // namespace
+
+std::vector<LoraWeight> read_lora(const llama_model * model, const std::string & path) {
     SafeTensors st = read_safetensors(path);
     if (lora_for(st) == LoraFor::dit) throw std::runtime_error(path + " is a lora for the dit, send it as dit_lora");
     rename_peft(st.header);
@@ -90,7 +92,7 @@ std::string write_gguf(const llama_model * model, const std::string & path) {
     }
     if (layers.empty()) throw std::runtime_error(path + " has no lora weights in the trainer layout");
 
-    std::vector<std::pair<std::string, std::pair<Matrix, Matrix>>> out;
+    std::vector<LoraWeight> out;
     for (auto & [physical, modules] : layers) {
         const std::string prefix = "blk." + std::to_string(block(physical)) + ".";
         auto              load   = [&](const std::string & module, Matrix & a, Matrix & b) {
@@ -110,7 +112,7 @@ std::string write_gguf(const llama_model * model, const std::string & path) {
             load("linear_attn." + first, a1, b1);
             load("linear_attn." + second, a2, b2);
             fuse(a1, b1, a2, b2, a, b);
-            out.push_back({ prefix + weight + ".weight", { std::move(a), std::move(b) } });
+            out.push_back({ prefix + weight + ".weight", std::move(a), std::move(b) });
         };
         pair("in_proj_qkv", "in_proj_z", "attn_qkv_gate");
         pair("in_proj_b", "in_proj_a", "ssm_beta_alpha");
@@ -120,12 +122,20 @@ std::string write_gguf(const llama_model * model, const std::string & path) {
             if (name == NAMES.end()) throw std::runtime_error("the lora targets " + module + ", which this engine cannot map");
             Matrix a, b;
             load(module, a, b);
-            out.push_back({ prefix + name->second + ".weight", { std::move(a), std::move(b) } });
+            out.push_back({ prefix + name->second + ".weight", std::move(a), std::move(b) });
         }
     }
+    fprintf(stderr, "[LM] %s: %zu lora weights, layers to blocks with loop %d+%d x%d\n", path.c_str(), out.size(), start, length, depth);
+    return out;
+}
 
+namespace {
+
+std::string write_gguf(const llama_model * model, const std::string & path) {
+    const std::vector<LoraWeight> out  = read_lora(model, path);
+    const std::string             arch = meta(model, "general.architecture");
     size_t bytes = 1 << 20;
-    for (auto & [_, ab] : out) bytes += (ab.first.v.size() + ab.second.v.size()) * 2 + 2 * ggml_tensor_overhead() + 64;
+    for (const LoraWeight & w : out) bytes += (w.a.v.size() + w.b.v.size()) * 2 + 2 * ggml_tensor_overhead() + 64;
     ggml_init_params ip  = { bytes, nullptr, false };
     ggml_context *   ctx = ggml_init(ip);
     gguf_context *   g   = gguf_init_empty();
@@ -134,9 +144,7 @@ std::string write_gguf(const llama_model * model, const std::string & path) {
     gguf_set_val_str(g, "adapter.type", "lora");
     // the scale is already in B, so llama must not divide by the (fused) rank again
     gguf_set_val_f32(g, "adapter.lora.alpha", 0.0f);
-    for (auto & [name, ab] : out) {
-        const Matrix & a  = ab.first;
-        const Matrix & b  = ab.second;
+    for (const auto & [name, a, b] : out) {
         ggml_tensor *  ta = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, a.cols, a.rows);
         ggml_tensor *  tb = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, b.cols, b.rows);
         ggml_fp32_to_fp16_row(a.v.data(), (ggml_fp16_t *) ta->data, (int64_t) a.v.size());
@@ -152,7 +160,6 @@ std::string write_gguf(const llama_model * model, const std::string & path) {
     gguf_free(g);
     ggml_free(ctx);
     if (!ok) throw std::runtime_error("cannot write " + tmp);
-    fprintf(stderr, "[LM] %s: %zu lora weights, layers to blocks with loop %d+%d x%d\n", path.c_str(), out.size(), start, length, depth);
     return tmp;
 }
 

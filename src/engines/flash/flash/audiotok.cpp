@@ -108,7 +108,8 @@ struct AudioTok::Impl {
 
     // the host lm keeps its own context and lora, ours only sees the tokenizer lora
     bool load_host(const std::function<void(size_t, bool)> & room, std::string * err) {
-        if (!host->ensure(err)) return false;
+        // a lora blended into the weights would change what the tokenizer hears
+        if (!host->use_lora("", 0.0f, err) || !host->ensure(err)) return false;
         std::error_code ec;
         if (room) room(CONTEXT_BYTES + (size_t) std::filesystem::file_size(lora, ec), true);
         model    = host->model();

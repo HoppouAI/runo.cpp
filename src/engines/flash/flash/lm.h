@@ -19,6 +19,7 @@ struct LmOptions {
     int         batch      = 512;  // prompt tokens per pass
     int         slots      = 1;    // songs that can sample at once, their steps share one decode
     bool        vocab_only = false;
+    bool        blend      = true;  // loras go into the weights, off runs them next to the weights on every token
 };
 
 // one stage's sampling rule, same fields as the acemusic-lm sample command

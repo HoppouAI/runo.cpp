@@ -1,5 +1,6 @@
 // sampling core adapted from ACE-Music-V1-Flash src/cpp/tools/acemusic-lm.cpp (Apache-2.0)
 #include "flash/lm.h"
+#include "flash/blend.h"
 #include "flash/lora.h"
 
 #include "arg.h"
@@ -130,6 +131,7 @@ struct Lm::Impl {
     std::string              lora_path;
     float                    lora_scale = 0.0f;
     bool                     lora_on    = false;
+    Blend                    blend;
     common_init_result_ptr             target;
     common_speculative_init_result_ptr drafter;
     std::string              type;
@@ -1024,6 +1026,7 @@ void Lm::unload() {
     d->lora_on    = false;
     d->lora_path.clear();
     d->lora_scale = 0.0f;
+    d->blend.forget();
     d->drafter.reset();
     d->draft_context = nullptr;
     if (d->target) d->target.reset();
@@ -1272,6 +1275,45 @@ bool Lm::use_lora(const std::string & path, float scale, std::string * err) {
     if (off && !d->lora_on) return true;
     if (!off && d->lora_on && path == d->lora_path && scale == d->lora_scale) return true;
     if (!ensure(err)) return false;
+    auto settle = [&]() {
+        d->lora_on    = !off;
+        d->lora_scale = off ? 0.0f : scale;
+        for (Slot & slot : d->slots) slot.exact = false;
+        fprintf(stderr, "[LM] lora %s\n", off ? "off" : (path + " at " + std::to_string(scale)).c_str());
+    };
+    if (!off && d->opts.blend && std::filesystem::path(path).extension() != ".gguf") {
+        try {
+            const std::vector<LoraWeight> weights = read_lora(d->model, path);
+            std::string                   why;
+            std::lock_guard<std::mutex>   hold(d->ctx_mu);
+            llama_synchronize(d->context);
+            if (d->blend.apply(d->model, d->opts.model, weights, scale, &why)) {
+                llama_set_adapters_lora(d->context, nullptr, 0, nullptr);
+                if (d->lora) llama_adapter_lora_free(d->lora);
+                d->lora      = nullptr;
+                d->lora_path = path;
+                settle();
+                return true;
+            }
+            fprintf(stderr, "[LM] not blending the lora, it runs next to the weights: %s\n", why.c_str());
+        } catch (const std::exception & e) {
+            if (err) *err = e.what();
+            return false;
+        }
+    }
+    if (d->blend.active()) {
+        bool clean;
+        {
+            std::lock_guard<std::mutex> hold(d->ctx_mu);
+            llama_synchronize(d->context);
+            clean = d->blend.restore(d->model, d->opts.model, err);
+        }
+        d->lora_on = false;
+        if (!clean) {
+            unload();
+            return false;
+        }
+    }
     llama_adapter_lora * next = d->lora;
     if (!off && (path != d->lora_path || !d->lora)) {
         next = load_lora(d->model, path, err);
@@ -1294,10 +1336,7 @@ bool Lm::use_lora(const std::string & path, float scale, std::string * err) {
         d->lora      = next;
         d->lora_path = path;
     }
-    d->lora_on    = !off;
-    d->lora_scale = off ? 0.0f : scale;
-    for (Slot & slot : d->slots) slot.exact = false;
-    fprintf(stderr, "[LM] lora %s\n", off ? "off" : (path + " at " + std::to_string(scale)).c_str());
+    settle();
     return true;
 }
 

@@ -124,6 +124,7 @@ set(FLASH_DIR src/engines/flash)
 add_library(runo-flash STATIC
     ${FLASH_DIR}/flash/lm.cpp
     ${FLASH_DIR}/flash/lora.cpp
+    ${FLASH_DIR}/flash/blend.cpp
     ${FLASH_DIR}/flash/audio.cpp
     ${FLASH_DIR}/flash/audiotok.cpp
     ${FLASH_DIR}/flash/song.cpp
