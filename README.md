@@ -169,6 +169,7 @@ runo.cpp only exists because of these projects:
 | [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) | ACE Studio and StepFun | see repo | The model the ACE engine runs |
 | [ACE-Music-V1-Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash) | TimeDomain | Apache-2.0 code | The Flash DiT, decoder and LM sampler code, and the llama.cpp loop patch our Flash engine is ported from |
 | [YuE2](https://huggingface.co/m-a-p/YuE2-3B), [SheetSage2](https://huggingface.co/m-a-p/SheetSage2) | [Multimodal Art Projection](https://huggingface.co/m-a-p) | Non commercial | The models our YuE2 engine runs |
+| [YuE2-RS-FTW-4.6B](https://huggingface.co/goldhub/YuE2-RS-FTW-4.6B) | [Ruach Studio](https://github.com/igrbible/Ruach_Studio) (goldhub) | CC BY-NC-SA 4.0 | The bigger YuE2 fine-tune our YuE2 engine runs |
 | [SheetSage](https://github.com/chrisdonahue/sheetsage) | Chris Donahue | see repo | The original transcriber |
 | [SheetSage2-Refined](https://huggingface.co/anime-song/SheetSage2-Refined) | anime-song | MIT code | The default transcriber |
 | [Yue2-WannabeTokenizer](https://huggingface.co/ManyOtherFunctions/Yue2-WannabeTokenizer) | ManyOtherFunctions | see repo | Audio to YuE2 tokens |
@@ -190,5 +191,6 @@ Model weights keep their own licenses, so read them before you ship anything:
 | Model | License |
 |---|---|
 | ACE Music v1 Flash | ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved. Anything you put in front of people has to show "ACE Music" linked to https://acemusic.ai, and a hosted service whose main purpose is music generation needs a separate license from them. |
-| YuE2, SheetSage2 and the YuE2 fine-tunes | Non commercial (CC BY-NC 4.0 or similar) |
+| YuE2 and SheetSage2 | Non commercial (CC BY-NC 4.0 or similar) |
+| YuE2-RS-FTW-4.6B | [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). Non commercial, and merges or fine-tunes made from it have to keep the same license |
 | Everything else | See the credits table above |
