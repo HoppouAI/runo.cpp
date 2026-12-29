@@ -1,5 +1,7 @@
 #include "mul-mat-post.cuh"
 #include "convert.cuh"
+#include "narrow.cuh"
+#include "unary.cuh"
 #include "ggml-impl.h"
 
 enum mm_post_act { MM_POST_NONE, MM_POST_GELU_ERF, MM_POST_TANH, MM_POST_SIGMOID };
@@ -125,6 +127,72 @@ static mm_post_tail mm_post_match(const ggml_cgraph * cgraph, int i) {
     return t;
 }
 
+// halves of a row to value times silu(gate) or sigmoid(gate)
+template <bool sigmoid, typename T, typename D>
+static __global__ void mm_glu_kernel(const T * t, const float * bias, D * dst, const int total, const uint3 half_cols, const int gate_at, const int val_at) {
+    const int idx = blockIdx.x*blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const int row = (int) fastdiv((uint32_t) idx, half_cols), col = idx - row*(int) half_cols.z;
+    const T * r   = t + (int64_t) row*2*half_cols.z + col;
+    float     g   = ggml_cuda_cast<float>(r[gate_at]), v = ggml_cuda_cast<float>(r[val_at]);
+    if (bias) {
+        g += bias[col + gate_at];
+        v += bias[col + val_at];
+    }
+    dst[idx] = ggml_cuda_cast<D>(v * (sigmoid ? 1.0f / (1.0f + expf(-g)) : ggml_cuda_op_silu_single(g)));
+}
+
+struct mm_glu {
+    int  last    = 0;
+    bool sigmoid = false;
+    bool swapped = false;
+};
+
+// a swiglu, or the sigmoid one spelled out as mul(first half, sigmoid(second half)), that is all that reads node j
+static mm_glu mm_glu_match(const ggml_cgraph * cgraph, int j) {
+    const ggml_tensor * x = cgraph->nodes[j];
+    const int           a = ggml_cuda_next_real(cgraph, j);
+    if (a >= cgraph->n_nodes || !mm_post_plain(x) || x->ne[0] % 2 != 0 || (x->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return {};
+    }
+    const ggml_tensor * n = cgraph->nodes[a];
+    if (n->op == GGML_OP_GLU) {
+        const bool ok = n->src[0] == x && !n->src[1] && ggml_get_op_params_i32(n, 0) == GGML_GLU_OP_SWIGLU && mm_post_plain(n) && ggml_node_get_use_count(cgraph, j) == 1;
+        return ok ? mm_glu{ a, false, ggml_get_op_params_i32(n, 1) != 0 } : mm_glu{};
+    }
+    const int b = ggml_cuda_next_real(cgraph, a), s = ggml_cuda_next_real(cgraph, b), m = ggml_cuda_next_real(cgraph, s);
+    if (n->op != GGML_OP_CONT || m >= cgraph->n_nodes || ggml_node_get_use_count(cgraph, j) != 2) {
+        return {};
+    }
+    const ggml_tensor * r = cgraph->nodes[b], * g = cgraph->nodes[s], * out = cgraph->nodes[m];
+    auto half_of = [&](const ggml_tensor * c, size_t off) {
+        const ggml_tensor * v = c->op == GGML_OP_CONT ? c->src[0] : nullptr;
+        return v && v->op == GGML_OP_VIEW && v->src[0] == x && v->ne[0]*2 == x->ne[0] && v->nb[0] == x->nb[0] && ggml_nrows(v) == ggml_nrows(x) && v->nb[1] == x->nb[1] &&
+            (const char *) v->data == (const char *) x->data + off;
+    };
+    if (!half_of(n, 0) || !half_of(r, x->nb[1]/2) || g->op != GGML_OP_UNARY || ggml_get_unary_op(g) != GGML_UNARY_OP_SIGMOID || g->src[0] != r || out->op != GGML_OP_MUL ||
+            out->src[0] != n || out->src[1] != g || !mm_post_plain(out)) {
+        return {};
+    }
+    for (int k : { a, b, s }) {
+        if (ggml_node_get_use_count(cgraph, k) != 1) {
+            return {};
+        }
+    }
+    return { m, true, true };
+}
+
+template <typename T, typename D>
+static void mm_glu_run(ggml_backend_cuda_context & ctx, const mm_glu & g, const T * t, const ggml_tensor * bias, D * dst, const ggml_tensor * mm) {
+    const int     total = (int) (ggml_nelements(mm)/2), half_cols = (int) (mm->ne[0]/2);
+    const float * b     = bias ? (const float *) bias->data : nullptr;
+    const auto    run   = g.sigmoid ? mm_glu_kernel<true, T, D> : mm_glu_kernel<false, T, D>;
+    run<<<(total + 255)/256, 256, 0, ctx.stream()>>>(t, b, dst, total, init_fastdiv_values(half_cols), g.swapped ? half_cols : 0, g.swapped ? 0 : half_cols);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 int ggml_cuda_try_fuse_mul_mat_post(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     ggml_backend_cuda_context & ctx = *cuda_ctx;
     ggml_tensor *               mm  = cgraph->nodes[i];
@@ -132,12 +200,60 @@ int ggml_cuda_try_fuse_mul_mat_post(ggml_backend_cuda_context * cuda_ctx, ggml_c
         return 0;
     }
 
+    // mul_mat [bias] and a gated unit, f16 the whole way when another mul_mat takes the result
+    if (ctx.narrow_on && i + 1 < cgraph->n_nodes && mm->ne[2]*mm->ne[3] == 1) {
+        const ggml_tensor * bias = nullptr;
+        int                 end  = i;
+        if (cgraph->nodes[i + 1]->op == GGML_OP_ADD && ggml_node_get_use_count(cgraph, i) == 1 && !(mm->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                (bias = mm_post_bias(cgraph->nodes[i + 1], mm))) {
+            end = i + 1;
+        }
+        const mm_glu g = mm_glu_match(cgraph, end);
+        if (g.last) {
+            ggml_tensor *              out = cgraph->nodes[g.last];
+            ggml_cuda_pool_alloc<half> h(ctx.pool(), ggml_nelements(mm));
+            const bool                 raw = ggml_cuda_mul_mat_cublas_raw(ctx, mm->src[0], mm->src[1], mm, h.get());
+            const float *              f   = (const float *) mm->data;
+            const char *               o0  = (const char *) out->data;
+            // floats sit in the graph's own memory, which the result may reuse
+            const bool clash = !raw && o0 < (const char *) mm->data + ggml_nbytes(mm) && (const char *) mm->data < o0 + ggml_nbytes(out);
+            ggml_cuda_pool_alloc<float> copy(ctx.pool());
+            if (clash) {
+                copy.alloc(ggml_nelements(mm));
+                CUDA_CHECK(cudaMemcpyAsync(copy.get(), f, ggml_nbytes(mm), cudaMemcpyDeviceToDevice, ctx.stream()));
+                f = copy.get();
+            }
+            auto run = [&](auto * dst) {
+                if (raw) {
+                    mm_glu_run(ctx, g, h.get(), bias, dst, mm);
+                } else {
+                    mm_glu_run(ctx, g, f, bias, dst, mm);
+                }
+            };
+            if (ggml_cuda_narrow_mark(ctx, cgraph, g.last)) {
+                run((half *) out->data);
+            } else {
+                run((float *) out->data);
+            }
+            return g.last - i;
+        }
+    }
+
     // mul_mat plus a cast of it to f16, the f16 is what cublas made in the first place
     if (i + 1 < cgraph->n_nodes) {
         ggml_tensor * cast = cgraph->nodes[i + 1];
         if (cast->op == GGML_OP_CPY && cast->src[0] == mm && cast->type == GGML_TYPE_F16 && ggml_is_contiguous(cast) &&
                 ggml_are_same_shape(cast, mm)) {
-            if (ggml_cuda_mul_mat_cublas_raw(ctx, mm->src[0], mm->src[1], mm, (half *) cast->data)) {
+            // the graph may have given the input's memory to the cast already, a narrow input is read from right there
+            const ggml_tensor *        in = mm->src[1];
+            ggml_cuda_pool_alloc<half> side(ctx.pool());
+            const bool clash = ctx.narrow.count(in) && (const char *) in->data < (const char *) cast->data + ggml_nbytes(cast) &&
+                (const char *) cast->data < (const char *) in->data + ggml_nbytes(in);
+            half *     raw   = clash ? side.alloc(ggml_nelements(mm)) : (half *) cast->data;
+            if (ggml_cuda_mul_mat_cublas_raw(ctx, mm->src[0], in, mm, raw)) {
+                if (clash) {
+                    CUDA_CHECK(cudaMemcpyAsync(cast->data, raw, ggml_nbytes(cast), cudaMemcpyDeviceToDevice, ctx.stream()));
+                }
                 if (ggml_node_get_use_count(cgraph, i) > 1 || (mm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
                     ggml_get_to_fp32_cuda(GGML_TYPE_F16)(cast->data, (float *) mm->data, ggml_nelements(mm), ctx.stream());
                 }

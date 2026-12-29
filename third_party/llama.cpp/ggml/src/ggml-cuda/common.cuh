@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1437,6 +1438,10 @@ struct ggml_backend_cuda_context {
     explicit ggml_backend_cuda_context(int device);
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
+
+    // f32 tensors of the running graph that were written as f16, see narrow.cuh
+    std::unordered_set<const ggml_tensor *> narrow;
+    bool                                    narrow_on = false;
 
     ~ggml_backend_cuda_context();
 

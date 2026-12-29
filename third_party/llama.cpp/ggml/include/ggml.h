@@ -283,6 +283,7 @@ extern "C" {
     enum ggml_op_hint {
         GGML_HINT_NONE             = 0,
         GGML_HINT_SRC0_IS_HADAMARD = 1,
+        GGML_HINT_F16_BULK         = 2, // thousands of rows in src1: unpack quantized weights to f16 and let the graph hand f16 from op to op
     };
 
     // model file types

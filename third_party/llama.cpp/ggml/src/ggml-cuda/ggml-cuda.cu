@@ -38,6 +38,7 @@
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/mul-mat-post.cuh"
+#include "ggml-cuda/narrow.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -1911,6 +1912,16 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     using traits = batched_mul_mat_traits<compute_type>;
     using cuda_t = typename traits::cuda_type;
 
+    ggml_tensor slim;
+    if (ctx.narrow.count(src1)) {
+        slim      = *src1;
+        slim.type = GGML_TYPE_F16;
+        for (size_t & nb : slim.nb) {
+            nb /= 2;
+        }
+        src1 = &slim;
+    }
+
     // F32 chunks can have padding between rows to preserve the original destination stride.
     GGML_ASSERT(ggml_is_contiguous(dst) ||
         (compute_type == GGML_TYPE_F32 && ggml_is_contiguous_1(dst)));
@@ -2125,8 +2136,18 @@ bool ggml_cuda_mul_mat_cublas_raw(ggml_backend_cuda_context & ctx, const ggml_te
     return ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst, raw);
 }
 
+// quantized weights the graph asked to have unpacked
+static bool ggml_cuda_mul_mat_expands(const ggml_tensor * dst) {
+    return ggml_get_op_params_i32(dst, 1) == GGML_HINT_F16_BULK && ggml_is_quantized(dst->src[0]->type) && ggml_is_contiguous(dst->src[0]) && dst->src[1]->ne[1] >= 256;
+}
+
 bool ggml_cuda_mul_mat_is_cublas_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
     static const bool forced = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") != nullptr;
+    if (!forced && dst->op == GGML_OP_MUL_MAT && ggml_cuda_mul_mat_expands(dst)) {
+        return dst->src[1]->type == GGML_TYPE_F32 && dst->src[1]->nb[0] == sizeof(float) && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
+            ggml_nelements(dst) <= INT_MAX - 256 && ggml_prec_get_acc(dst) != GGML_PREC_F32 && ggml_prec_get_acc(dst) != GGML_PREC_BF16 &&
+            fast_fp16_hardware_available(ggml_cuda_info().devices[ctx.device].cc);
+    }
     if (forced || dst->op != GGML_OP_MUL_MAT || dst->src[0]->type != GGML_TYPE_F16 || dst->src[1]->type != GGML_TYPE_F32 ||
             dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || ggml_nelements(dst) > INT_MAX - 256 ||
             ggml_prec_get_acc(dst) == GGML_PREC_F32 || ggml_prec_get_acc(dst) == GGML_PREC_BF16 || ggml_cuda_op_mul_mat_use_fwht(dst)) {
@@ -2238,7 +2259,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
         && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
     // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
-    if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
+    if (bad_padding_clear || ggml_cuda_mul_mat_expands(dst) || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
         return;
     }
@@ -3183,6 +3204,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
+    ggml_cuda_narrow_begin(*cuda_ctx, cgraph);
 
     // flag used to determine whether it is an integrated_gpu
     const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;

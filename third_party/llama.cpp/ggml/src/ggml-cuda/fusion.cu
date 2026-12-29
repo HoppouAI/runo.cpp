@@ -11,6 +11,7 @@
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "mul-mat-post.cuh"
+#include "narrow.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
@@ -2002,6 +2003,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (int n = ggml_cuda_try_fuse_mul_mat_post(cuda_ctx, cgraph, i)) {
             return n;
         }
+    } else if (int n = ggml_cuda_try_fuse_narrow(*cuda_ctx, cgraph, i)) {
+        return n;
     }
 
     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
