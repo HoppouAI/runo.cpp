@@ -462,8 +462,9 @@ template <typename Fn> static void sf_istft(const SFModel * m, const BSRFFT & ff
 struct SFGraph {
     ggml_context * ctx;
     ggml_cgraph *  gf;
+    bool           on_cpu;
 
-    SFGraph() {
+    explicit SFGraph(const SFModel * m) : on_cpu(m->backend == m->cpu_backend) {
         ctx = ggml_init({ SF_MAX_NODES * ggml_tensor_overhead() + ggml_graph_overhead_custom(SF_MAX_NODES, false), NULL, true });
         gf  = ggml_new_graph_custom(ctx, SF_MAX_NODES, false);
     }
@@ -504,6 +505,11 @@ struct SFGraph {
     ggml_tensor * depthwise(const SFLin & l, ggml_tensor * x, bool h = false, int stride = 1) {
         const int64_t C = x->ne[0], K = l.w->ne[1];
         ggml_tensor * k = ggml_reshape_4d(ctx, l.w, h ? 1 : K, h ? K : 1, 1, C);
+        if (on_cpu) {
+            // ggml-cpu wants channels first weights to go with a channels first input
+            k = ggml_cont(ctx, ggml_transpose(ctx, ggml_cast(ctx, ggml_reshape_2d(ctx, l.w, K, C), GGML_TYPE_F32)));
+            k = ggml_permute(ctx, ggml_reshape_4d(ctx, k, 1, C, h ? 1 : K, h ? K : 1), 2, 3, 0, 1);
+        }
         ggml_tensor * p = h ? ggml_permute(ctx, x, 2, 0, 1, 3) : ggml_permute(ctx, ggml_reshape_4d(ctx, x, C, x->ne[1], 1, x->ne[2]), 2, 0, 1, 3);
         ggml_tensor * y = ggml_conv_2d_dw_direct(ctx, k, p, h ? 1 : stride, h ? stride : 1, h ? 0 : (int) K / 2, h ? (int) K / 2 : 0, 1, 1);
         y               = ggml_permute(ctx, y, 1, 2, 0, 3);
@@ -516,7 +522,7 @@ struct SFGraph {
 // audio encoder, then every separator's adapters into the state tensors
 static bool sf_run_encoder(SFModel * m, const std::vector<float> & patches, int steps, int frames, const std::vector<bool> & use) {
     const SFConfig & c = m->cfg;
-    SFGraph          g;
+    SFGraph          g(m);
     ggml_context *   ctx = g.ctx;
     const int        W = c.enc_dim, H = c.enc_heads, D = W / H, N = steps * SF_PATCHES, L = c.enc_depth + 1;
 
@@ -711,7 +717,7 @@ struct SFMaskSlab {
 // spectra [plane][frame][bin] of the inputs to masks in raw, laid out [slab][plane][frame][bin]
 static bool sf_run_separator(SFModel * m, const SFSeparator & s, const float * spec, int pass, int feat_frames, BSRHostBuf & raw) {
     const SFConfig & c = m->cfg;
-    SFGraph          g;
+    SFGraph          g(m);
     ggml_context *   ctx = g.ctx;
     const int        T = SF_FRAMES, F = SF_BINS, B = c.bands, dim = c.dim, planes = 2 * SF_CH * m->inputs;
 
