@@ -17,7 +17,7 @@ struct Voice::Parts {
     Synthesizer synth;
     std::optional<VoiceIndex> index;
 
-    Parts(const Gguf & file, hsvc::Device & dev) : synth(file, dev), index(load_index(file, synth.config().embedding_dim())) {}
+    Parts(const Gguf & file, hsvc::Device & dev) : synth(file, dev), index(load_index(file, synth.config().embedding_dim(), dev)) {}
 };
 
 namespace {
@@ -96,7 +96,7 @@ Info read_info(const std::string & path) {
 
 Voice::Voice(const std::string & path, hsvc::Device & dev) : parts_(std::make_unique<Parts>(Gguf(path), dev)) {}
 Voice::~Voice() = default;
-size_t Voice::bytes() const { return parts_->synth.bytes(); }
+size_t Voice::bytes() const { return parts_->synth.bytes() + (parts_->index && parts_->index->card ? parts_->index->card->bytes() : 0); }
 
 std::vector<float> Voice::convert(hsvc::Device & dev, const Listener & ears, const std::vector<float> & wav, int rate, const Options & opt) {
     using Clock = std::chrono::steady_clock;
@@ -141,7 +141,7 @@ std::vector<float> Voice::convert(hsvc::Device & dev, const Listener & ears, con
         if (feats.size() != heard * dim) throw std::runtime_error("this voice needs a different content model");
         clock(1);
         const auto raw = guarded ? feats : std::vector<float>{};
-        if (parts_->index) blend_with_index(*parts_->index, feats, static_cast<int>(heard), opt.index);
+        if (parts_->index) blend_with_index(dev, *parts_->index, feats, static_cast<int>(heard), opt.index);
         clock(2);
         SynthInput in;
         size_t frames = std::min((end - begin) / kHop, heard * 2);
