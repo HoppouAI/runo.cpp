@@ -852,7 +852,7 @@ struct SFEstimate {
 // full track at 44.1k: mix planar [2][L], out[stem] planar [2][L], only stems named in want are made
 static bool sf_separate_stems(SFModel * m, const float * mix, int L, int overlap, int passes, const std::vector<bool> & want,
                               std::vector<std::vector<float>> & out, bool (*cancel)(void *) = nullptr, void * cancel_data = nullptr,
-                              const char * label = "") {
+                              const char * label = "", const SepReady & ready = {}) {
     const SFConfig & c = m->cfg;
     const int        C = SF_CHUNK, NS = (int) c.stems.size(), n_seps = (int) m->seps.size();
     // 1 only overlaps the fades, close to half the work of 2
@@ -960,12 +960,32 @@ static bool sf_separate_stems(SFModel * m, const float * mix, int L, int overlap
             }
         }
     };
+    const SepPeek peek = [&](int s, int from, int n, float * dst) {
+        for (int ch = 0; ch < SF_CH; ch++) {
+            const float * src = result[s].data() + (size_t) ch * Lp + pad + from;
+            for (int i = 0; i < n; i++) {
+                float w                  = weight[pad + from + i];
+                dst[(size_t) ch * n + i] = w > 0.0f ? src[i] / w : 0.0f;
+            }
+        }
+    };
+    std::future<void> feed;
+    auto              tell = [&](int upto) {
+        if (feed.valid()) {
+            feed.get();
+        }
+        upto = (std::max)(0, (std::min)(upto, L));
+        if (ready && upto > 0) {
+            feed = std::async(std::launch::async, [&, upto]() { ready(upto, peek); });
+        }
+    };
     for (int n = 0; ok && n < total; n++) {
         if (cancel && cancel(cancel_data)) {
             ok = false;
             break;
         }
-        SFChunk fresh = next.get();
+        SFChunk   fresh = next.get();
+        const int begin = fresh.start - pad;
         if (n + 1 < total) {
             next = std::async(std::launch::async, prepare, n + 1);
         }
@@ -979,6 +999,7 @@ static bool sf_separate_stems(SFModel * m, const float * mix, int L, int overlap
             enc_ms += t.ms();
             // the cpu still turns the last chunk's masks into sound while the gpu listens to this one
             settle();
+            tell(begin);
             cur = std::move(fresh);
             for (int p = 0; ok && p < P; p++) {
                 for (int s = 0; ok && s < n_seps; s++) {
@@ -1042,6 +1063,9 @@ static bool sf_separate_stems(SFModel * m, const float * mix, int L, int overlap
                     }
                 }
             }
+        } else {
+            settle();
+            tell(begin);
         }
         ace_progress("separate", n + 1, total, label);
     }
@@ -1053,6 +1077,12 @@ static bool sf_separate_stems(SFModel * m, const float * mix, int L, int overlap
     settle();
     if (next.valid()) {
         next.get();
+    }
+    if (ok) {
+        tell(L);
+    }
+    if (feed.valid()) {
+        feed.get();
     }
     if (!ok) {
         return false;

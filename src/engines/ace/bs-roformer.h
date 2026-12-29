@@ -6,6 +6,7 @@
 #include "ggml.h"
 #include "gguf-weights.h"
 #include "progress.h"
+#include "separate-ready.h"
 #include "timer.h"
 
 #include <algorithm>
@@ -587,7 +588,8 @@ static int bsr_chunk_len(const BSRModel * m) {
 
 // full track at the model rate: mix planar [ch][L], out[stem] planar [ch][L], overlap 0 means the model default
 static bool bsr_separate_stems(BSRModel * m, const float * mix, int L, int overlap, std::vector<std::vector<float>> & out,
-                               bool (*cancel)(void *) = nullptr, void * cancel_data = nullptr, const char * label = "") {
+                               bool (*cancel)(void *) = nullptr, void * cancel_data = nullptr, const char * label = "",
+                               const SepReady & ready = {}) {
     const BSRConfig & c  = m->cfg;
     int               CH = c.channels, NS = (int) c.stems.size();
     int               C  = bsr_chunk_len(m);
@@ -670,6 +672,26 @@ static bool bsr_separate_stems(BSRModel * m, const float * mix, int L, int overl
         }
     };
 
+    const SepPeek peek = [&](int s, int from, int n, float * dst) {
+        for (int ch = 0; ch < CH; ch++) {
+            const float * src = result[s].data() + (size_t) ch * Lp + off + from;
+            for (int k = 0; k < n; k++) {
+                float cnt                = counter[off + from + k];
+                dst[(size_t) ch * n + k] = cnt > 0.0f ? src[k] / cnt : 0.0f;
+            }
+        }
+    };
+    std::future<void> feed;
+    auto              tell = [&](int upto) {
+        if (feed.valid()) {
+            feed.get();
+        }
+        upto = (std::max)(0, (std::min)(upto, L));
+        if (ready && CH == 2 && upto > 0) {
+            feed = std::async(std::launch::async, [&, upto]() { ready(upto, peek); });
+        }
+    };
+
     // the cpu readies the next chunk and finishes the last one while the gpu runs this one
     Timer             t_all;
     double            gpu_ms = 0.0;
@@ -698,10 +720,15 @@ static bool bsr_separate_stems(BSRModel * m, const float * mix, int L, int overl
             }
         }
         settle();
+        tell(n * step - off);
         post = std::async(std::launch::async, finish, n, loud);
         ace_progress("separate", n + 1, total, label);
     }
     post.get();
+    tell(L);
+    if (feed.valid()) {
+        feed.get();
+    }
     fprintf(stderr, "[BSR] %s: %d chunks, %.1fs of audio in %.2fs (gpu %.2fs)\n", c.name.c_str(), total,
             (double) L / c.sample_rate, t_all.ms() / 1000.0, gpu_ms / 1000.0);
 

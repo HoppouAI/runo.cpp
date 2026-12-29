@@ -37,6 +37,7 @@
 #include "pipeline-understand.h"
 #include "progress.h"
 #include "request.h"
+#include "separate-live.h"
 #include "synth-batch-runner.h"
 #include "task-types.h"
 #include "vae.h"
@@ -291,6 +292,8 @@ struct Job {
     std::vector<long long> seeds;
     double                 phase_at    = 0.0;
     double                 notified_at = 0.0;
+
+    SepLive live;
 
     // memory ordering contract: result_body and result_mime are written
     // before status is stored (seq_cst). the client loads status (seq_cst)
@@ -547,6 +550,11 @@ static std::string job_status_json(Job & job) {
     body += ",\"seeds\":[";
     for (size_t i = 0; i < job.seeds.size(); i++) {
         body += (i ? "," : "") + std::to_string(job.seeds[i]);
+    }
+    body += "],\"live\":[";
+    const auto live = job.live.frames();
+    for (size_t i = 0; i < live.size(); i++) {
+        body += (i ? "," : "") + std::to_string(live[i]);
     }
     return body + "]}";
 }
@@ -1871,17 +1879,38 @@ static void separate_worker(std::shared_ptr<Job>   job,
                             std::vector<SepStep>   steps,
                             std::vector<SepOutput> outputs,
                             int                    overlap,
-                            float                  min_peak) {
+                            float                  min_peak,
+                            bool                   stream) {
     HelperJob             helper(g_store);
     const auto            reg_hold = registry_get();
     const ModelRegistry & reg      = *reg_hold;
     auto fail = [&](const char * why) {
         fprintf(stderr, "[Server] separate: %s\n", why);
+        job->live.close();
         job->status.store(job->cancel.load() ? JobStatus::CANCELLED : JobStatus::FAILED);
     };
     std::map<std::string, std::vector<float>> bufs;
     bufs["mix"] = std::move(mix);
     Timer t_all;
+
+    std::map<std::string, SepView> part;
+    std::vector<int>               sent(outputs.size(), 0);
+    if (stream) {
+        job->live.open(outputs.size(), L);
+    }
+    auto emit = [&]() {
+        for (size_t o = 0; o < outputs.size(); o++) {
+            std::vector<SepView> terms;
+            for (const auto & t : outputs[o].terms) {
+                const auto b = bufs.find(t);
+                terms.push_back(b != bufs.end() ? SepView{ b->second.data(), L } : part[t]);
+            }
+            sep_emit(job->live, o, sent[o], L, terms);
+        }
+        std::lock_guard<std::mutex> lock(mtx_progress);
+        job->version++;
+        cv_progress.notify_all();
+    };
 
     for (size_t i = 0; i < steps.size(); i++) {
         const SepStep & st = steps[i];
@@ -1933,8 +1962,43 @@ static void separate_worker(std::shared_ptr<Job>   job,
         std::vector<std::vector<float>> out;
         char                            label[192];
         snprintf(label, sizeof(label), "%d/%d %s", (int) i + 1, (int) steps.size(), (fission ? sf->cfg.name : bs->cfg.name).c_str());
-        bool ok = fission ? sf_separate_stems(sf, x, n, overlap, st.passes, want, out, sep_cancelled, job.get(), label) :
-                            bsr_separate_stems(bs, x, n, overlap, out, sep_cancelled, job.get(), label);
+        std::vector<SepTrack> tracks(NS);
+        SepTrack              over;
+        SepReady              ready;
+        if (stream && (sr == 48000 || sr == 44100)) {
+            ready = [&](int upto, const SepPeek & peek) {
+                for (int s = 0; s < NS; s++) {
+                    if (want[s]) {
+                        sep_extend(tracks[s], L, n, sr, upto, [&](int from, int count, float * dst) { peek(s, from, count, dst); });
+                    }
+                }
+                for (const auto & kv : st.keep) {
+                    const int idx = (int) (std::find(stems.begin(), stems.end(), kv.first) - stems.begin());
+                    if (idx < NS) {
+                        part[kv.second] = { tracks[idx].x.data(), tracks[idx].ready };
+                        continue;
+                    }
+                    const int from = over.ready;
+                    over.ready     = tracks[0].ready;
+                    if (over.x.empty()) {
+                        over.x.assign((size_t) 2 * L, 0.0f);
+                    }
+                    for (int ch = 0; ch < 2; ch++) {
+                        for (size_t k = (size_t) ch * L + from; k < (size_t) ch * L + over.ready; k++) {
+                            over.x[k] = in[k];
+                            for (const auto & t : tracks) {
+                                over.x[k] -= t.x[k];
+                            }
+                        }
+                    }
+                    part[kv.second] = { over.x.data(), over.ready };
+                }
+                emit();
+            };
+        }
+        // the uvr models need their chunks to overlap
+        bool ok = fission ? sf_separate_stems(sf, x, n, overlap, st.passes, want, out, sep_cancelled, job.get(), label, ready) :
+                            bsr_separate_stems(bs, x, n, overlap == 1 ? 2 : overlap, out, sep_cancelled, job.get(), label, ready);
         free(rs);
         if (!ok) {
             return fail("separation failed");
@@ -1965,6 +2029,10 @@ static void separate_worker(std::shared_ptr<Job>   job,
         out.clear();
         for (auto & kv : kept) {
             bufs[kv.first] = std::move(kv.second);
+        }
+        part.clear();
+        if (stream) {
+            emit();
         }
     }
 
@@ -2122,6 +2190,7 @@ static void handle_separate(const httplib::Request & req, httplib::Response & re
     }
     int   overlap  = (int) yyjson_get_int(yyjson_obj_get(root, "overlap"));
     float min_peak = (float) yyjson_get_num(yyjson_obj_get(root, "min_peak"));
+    bool  stream   = yyjson_get_bool(yyjson_obj_get(root, "stream"));
     yyjson_doc_free(doc);
     if (err.empty() && (steps.empty() || outputs.empty() || steps.size() > 8 || outputs.size() > 64)) {
         err = "need 1 to 8 steps and 1 to 64 outputs";
@@ -2152,8 +2221,8 @@ static void handle_separate(const httplib::Request & req, httplib::Response & re
     fprintf(stderr, "[Server] Job %s created (separate, %.2fs audio, %zu steps)\n", job->id.c_str(),
             (float) L / 48000.0f, steps.size());
     work_push(job, [job, mix = std::move(mix), L, steps = std::move(steps), outputs = std::move(outputs), overlap,
-                    min_peak]() mutable {
-        separate_worker(job, std::move(mix), L, std::move(steps), std::move(outputs), overlap, min_peak);
+                    min_peak, stream]() mutable {
+        separate_worker(job, std::move(mix), L, std::move(steps), std::move(outputs), overlap, min_peak, stream);
     });
     res.set_content("{\"id\":\"" + job->id + "\"}", "application/json");
 }
@@ -2514,7 +2583,15 @@ int start(int argc, char ** argv, runo::Routes & svr) {
                 json_error(res, 404, "Result not ready");
                 return;
             }
+            job->live.close();
             res.set_content(job->result_body, job->result_mime);
+            return;
+        }
+        // ?live=O&from=F: 16 bit stereo at 48k of output O from frame F, as far as it is split
+        if (req.has_param("live")) {
+            const size_t output = std::strtoull(req.get_param_value("live").c_str(), nullptr, 10);
+            const size_t from   = req.has_param("from") ? std::strtoull(req.get_param_value("from").c_str(), nullptr, 10) : 0;
+            res.set_content(job->live.read(output, from), "application/octet-stream");
             return;
         }
         // ?since=V long polls until the progress version moves past V or the job ends
