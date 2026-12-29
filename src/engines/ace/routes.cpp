@@ -1834,6 +1834,7 @@ struct SepStep {
     std::string                                      model;
     std::string                                      input;
     std::vector<std::pair<std::string, std::string>> keep;
+    int                                              passes = 0;
 };
 
 struct SepOutput {
@@ -1891,20 +1892,35 @@ static void separate_worker(std::shared_ptr<Job>   job,
         if (!e) {
             return fail("separation model not found");
         }
-        ModelKey key;
-        key.kind          = MODEL_SEP;
+        const bool fission = sf_is_file(e->path.c_str());
+        ModelKey   key;
+        key.kind          = fission ? MODEL_FISSION : MODEL_SEP;
         key.path          = e->path;
         key.max_seq       = 0;
         key.n_kv_sets     = 0;
         key.adapter_scale = 1.0f;
-        BSRModel * m      = store_require_sep(g_store, key);
-        if (!m) {
+        BSRModel * bs     = fission ? nullptr : store_require_sep(g_store, key);
+        SFModel *  sf     = fission ? store_require_fission(g_store, key) : nullptr;
+        if (!bs && !sf) {
             return fail("could not load the separation model");
         }
-        ModelHandle guard(g_store, m);
+        ModelHandle guard(g_store, fission ? (void *) sf : (void *) bs);
 
+        const std::vector<std::string> & stems = fission ? sf->cfg.stems : bs->cfg.stems;
+        const std::string                rest  = fission ? sf->cfg.residual : stems.size() == 1 ? bs->cfg.secondary : "";
+        const int                        NS    = (int) stems.size();
+        std::vector<bool>                want(NS, false);
+        for (const auto & kv : st.keep) {
+            const bool left = !rest.empty() && kv.first == rest;
+            if (!left && std::find(stems.begin(), stems.end(), kv.first) == stems.end()) {
+                return fail("requested stem is not in the model");
+            }
+            for (int s = 0; s < NS; s++) {
+                want[s] = want[s] || left || stems[s] == kv.first;
+            }
+        }
         const std::vector<float> & in = bufs[st.input];
-        int                        sr = m->cfg.sample_rate, n = L;
+        int                        sr =fission ? sf->cfg.sample_rate : bs->cfg.sample_rate, n = L;
         const float *              x  = in.data();
         float *                    rs = nullptr;
         if (sr != 48000) {
@@ -1914,41 +1930,36 @@ static void separate_worker(std::shared_ptr<Job>   job,
         if (!x) {
             return fail("resample failed");
         }
-        int                             NS = (int) m->cfg.stems.size();
         std::vector<std::vector<float>> out;
         char                            label[192];
-        snprintf(label, sizeof(label), "%d/%d %s", (int) i + 1, (int) steps.size(), m->cfg.name.c_str());
-        bool ok = bsr_separate_stems(m, x, n, overlap, out, sep_cancelled, job.get(), label);
+        snprintf(label, sizeof(label), "%d/%d %s", (int) i + 1, (int) steps.size(), (fission ? sf->cfg.name : bs->cfg.name).c_str());
+        bool ok = fission ? sf_separate_stems(sf, x, n, overlap, st.passes, want, out, sep_cancelled, job.get(), label) :
+                            bsr_separate_stems(bs, x, n, overlap, out, sep_cancelled, job.get(), label);
         free(rs);
         if (!ok) {
             return fail("separation failed");
         }
 
-        std::vector<float>                                      primary;
         std::vector<std::pair<std::string, std::vector<float>>> kept;
-        for (const auto & kv : st.keep) {
-            int idx = -1;
-            for (int s = 0; s < NS; s++) {
-                if (m->cfg.stems[s] == kv.first) {
-                    idx = s;
-                }
+        std::vector<std::vector<float>>                         full(NS);
+        for (int s = 0; s < NS; s++) {
+            if (want[s]) {
+                full[s] = sep_to_48k(out[s].data(), n, sr, L);
+                std::vector<float>().swap(out[s]);
             }
-            if (idx >= 0) {
-                kept.emplace_back(kv.second, sep_to_48k(out[idx].data(), n, sr, L));
-                if (NS > 1) {
-                    std::vector<float>().swap(out[idx]);
-                }
-            } else if (NS == 1 && kv.first == m->cfg.secondary) {
-                if (primary.empty()) {
-                    primary = sep_to_48k(out[0].data(), n, sr, L);
-                }
-                std::vector<float> rest(in.size());
-                for (size_t k = 0; k < rest.size(); k++) {
-                    rest[k] = in[k] - primary[k];
-                }
-                kept.emplace_back(kv.second, std::move(rest));
+        }
+        for (const auto & kv : st.keep) {
+            const int idx = (int) (std::find(stems.begin(), stems.end(), kv.first) - stems.begin());
+            if (idx < NS) {
+                kept.emplace_back(kv.second, full[idx]);
             } else {
-                return fail("requested stem is not in the model");
+                std::vector<float> left = in;
+                for (const auto & f : full) {
+                    for (size_t k = 0; k < f.size(); k++) {
+                        left[k] -= f[k];
+                    }
+                }
+                kept.emplace_back(kv.second, std::move(left));
             }
         }
         out.clear();
@@ -2068,7 +2079,7 @@ static void handle_separate(const httplib::Request & req, httplib::Response & re
     size_t       idx, max;
     yyjson_val * v;
     yyjson_arr_foreach(yyjson_obj_get(root, "steps"), idx, max, v) {
-        SepStep st{ str(v, "model", ""), str(v, "input", "mix"), {} };
+        SepStep st{ str(v, "model", ""), str(v, "input", "mix"), {}, (int) yyjson_get_int(yyjson_obj_get(v, "passes")) };
         if (!registry_find(reg.sep, st.model.c_str())) {
             err = "unknown separation model: " + st.model;
         } else if (!known.count(st.input)) {

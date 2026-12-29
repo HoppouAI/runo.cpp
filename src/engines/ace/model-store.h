@@ -53,6 +53,7 @@
 #include "metadata-fsm.h"
 #include "qwen3-enc.h"
 #include "qwen3-lm.h"
+#include "stem-fission.h"
 #include "vae-enc.h"
 #include "vae.h"
 
@@ -71,6 +72,7 @@ enum ModelKind {
     MODEL_FSQ_TOK,    // TokGGML        from acestep-v15-*.gguf (tokenizer.*)
     MODEL_FSQ_DETOK,  // DetokGGML      from acestep-v15-*.gguf (detokenizer.*)
     MODEL_SEP,        // BSRModel       from a bs-roformer stem separation gguf
+    MODEL_FISSION,    // SFModel        from a stem-fission gguf
 };
 
 struct ModelKey {
@@ -123,6 +125,7 @@ VAEGGML *    store_require_vae_dec(ModelStore * s, const ModelKey & k);
 TokGGML *    store_require_fsq_tok(ModelStore * s, const ModelKey & k);
 DetokGGML *  store_require_fsq_detok(ModelStore * s, const ModelKey & k);
 BSRModel *   store_require_sep(ModelStore * s, const ModelKey & k);
+SFModel *    store_require_fission(ModelStore * s, const ModelKey & k);
 
 // Release decrements the refcount for the module behind this handle.
 // Pass exactly the pointer returned by require. After release, the pointer
