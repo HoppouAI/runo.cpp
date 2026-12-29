@@ -126,7 +126,7 @@ Composer LoRAs get mixed into the weights when a song asks for one, so songs wit
 | `--flash-helper-gpu <n>`, `--yue2-helper-gpu <n>` | Puts that engine's decoders, encoders and transcriber on the n-th card, the language models stay where they are |
 | `--flash-helper-device <name>`, `--yue2-helper-device <name>` | Same, by device name |
 | `--lyrics-model <gguf>` | Loads the lyrics aligner |
-| `--voice-models <dir>` | Folder with `hsvc-shared.gguf` and your voices, one gguf each |
+| `--voice-models <dir>` | Folder with `hsvc-shared.gguf`, `hsvc-rmvpe.gguf` and your voices, one gguf each |
 | `--voice-gpu <n>` | Puts voice conversion on the n-th card |
 | `--flash-memory keep\|fit\|low` | Keep both Flash models in memory, take turns when they do not fit, or keep one at a time |
 | `--flash-prewarm`, `--flash-idle-unload <sec>` | Load Flash at startup, unload it after it sits idle |
@@ -162,7 +162,7 @@ Each engine's own routes sit under its prefix:
 { "voice": "my-voice", "rate": 48000, "channels": 2, "pitch": 0, "index": 0, "breath": 1, "seed": 0, "format": "wav", "keep": false }
 ```
 
-`voice` is the file name without `.gguf`. To use a voice from somewhere else, send its full path as `file` and the path of `hsvc-shared.gguf` as `shared` instead. `pitch` is in semitones. `index` goes from 0 to 1 and pulls the pronunciation toward the takes the voice was trained on. `breath` is the level of the noise part. `keep` leaves the models loaded for the next one. Give it a dry vocal on its own, not a full mix.
+`voice` is the file name without `.gguf`. To use a voice from somewhere else, send its full path as `file` and the path of `hsvc-shared.gguf` as `shared` instead. `pitch` is in semitones. `index` goes from 0 to 1 and pulls the pronunciation toward the takes the voice was trained on. `breath` is the level of the noise part. The melody is found with RMVPE when `hsvc-rmvpe.gguf` is next to `hsvc-shared.gguf`, and with the smaller HSPE when it is not. `pitch_model` picks one of them, `rmvpe` or `hspe`. `keep` leaves the models loaded for the next one. Give it a dry vocal on its own, not a full mix.
 
 Jobs work the same way everywhere: post to `synth`, get an id back, then poll `job?id=` or watch the websocket. While an engine is still loading its routes answer 503 with its state, so you can poll `/<engine>/health` until it is ready.
 
@@ -176,7 +176,7 @@ The `scripts` folder turns the original checkpoints into the gguf files the serv
 | `convert_ms2_encoder.py` | The MS2 latent encoder Flash uses to hear real songs |
 | `convert_hissyfilter.py` | Flash's optional hiss filter |
 | `convert_stem_fission.py` | Stem Fission Small, Large and dereverb as F16, Q8 or Q4 |
-| `convert_hsvc.py` | `voice` turns a trained HSVC voice (`.pth`) into a gguf, `shared` makes the one file every voice needs from SpIn v2 and HSPE |
+| `convert_hsvc.py` | `voice` turns a trained HSVC voice (`.pth`) into a gguf, `shared` makes the one file every voice needs from SpIn v2 and HSPE, `rmvpe` makes the better pitch model from `rmvpe.pt` |
 
 ## Credits
 
@@ -197,7 +197,8 @@ runo.cpp only exists because of these projects:
 | [MS2 Latent Encoder](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-MS2-Latent-Encoder) | mcnameface | Apache-2.0 code, Flash license weights | The encoder Flash prefers |
 | [Hissyfilter](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-hissyfilter) | mcnameface | Apache-2.0 code, Flash license weights | The optional hiss filter |
 | [w2v-bert-2.0-music-lyrics-ctc](https://huggingface.co/mrfakename/w2v-bert-2.0-music-lyrics-ctc) | mrfakename, from Meta's [w2v-bert-2.0](https://huggingface.co/facebook/w2v-bert-2.0) | MIT | The lyrics aligner |
-| [HSVC](https://github.com/IAHispano/HSVC), [HSPE](https://huggingface.co/IAHispano/HSPE) | IAHispano | MIT code, HSPE weights non commercial | The voice conversion our port follows, and its pitch model |
+| [HSVC](https://github.com/IAHispano/HSVC), [HSPE](https://huggingface.co/IAHispano/HSPE) | IAHispano | MIT code, HSPE weights non commercial | The voice conversion our port follows, and its small pitch model |
+| [RMVPE](https://github.com/Dream-High/RMVPE) | Haojie Wei and others, weights from [lj1995](https://huggingface.co/lj1995/VoiceConversionWebUI) | Apache-2.0 code, weights shared as MIT | Finds the melody for voice conversion |
 | [BS-RoFormer](https://github.com/lucidrains/BS-RoFormer) | Phil Wang, the UVR and MSST communities | MIT | Stem separation and its checkpoints |
 | [Stem Fission](https://github.com/facebookresearch/stem-fission) | Meta, with an audio encoder from [PupuM2D](https://github.com/sizigi/PupuM2D) | MIT | Stem separation and dereverb |
 | [cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [yyjson](https://github.com/ibireme/yyjson), [minimp3](https://github.com/lieff/minimp3), [dr_libs](https://github.com/mackron/dr_libs) | their authors | MIT and similar | The server, json, mp3 and wav handling |

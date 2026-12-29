@@ -3,6 +3,7 @@
 
 #include "content.h"
 #include "pitch.h"
+#include "rmvpe.h"
 #include "voice.h"
 
 #include <functional>
@@ -27,11 +28,20 @@ struct Cancelled : std::runtime_error {
 };
 
 struct Shared {
-    Weights w;
-    Content content;
-    Pitch   pitch;
+    Weights                  w;
+    std::unique_ptr<Weights> wr;
+    Content                  content;
+    Pitch                    pitch;
+    std::unique_ptr<Rmvpe>   rmvpe;
 
-    Shared(const std::string & path, Device & dev) : w(path, "hsvc-shared", &dev), content(w), pitch(w) {}
+    // without an rmvpe file the smaller hspe model finds the pitch
+    Shared(const std::string & path, const std::string & better, Device & dev) : w(path, "hsvc-shared", &dev), content(w), pitch(w) {
+        if (better.empty()) return;
+        wr    = std::make_unique<Weights>(better, "hsvc-rmvpe", &dev);
+        rmvpe = std::make_unique<Rmvpe>(*wr);
+    }
+
+    size_t bytes() const { return w.bytes() + (wr ? wr->bytes() : 0); }
 };
 
 struct Features {
@@ -64,7 +74,8 @@ inline Features listen(Device & dev, const Shared & shared, const Voice & voice,
             if (opt.cancelled && opt.cancelled()) throw Cancelled();
         };
     };
-    shared.pitch.run(dev, wav16, frames, c.f0, c.conf, tell("pitch"));
+    if (shared.rmvpe) shared.rmvpe->run(dev, wav16, frames, c.f0, c.conf, tell("pitch"));
+    else shared.pitch.run(dev, wav16, frames, c.f0, c.conf, tell("pitch"));
     std::vector<float> heard = shared.content.run(dev, wav16, tell("listening"));
     std::vector<float> leaned;
     if (opt.index > 0 && voice.indexed()) {

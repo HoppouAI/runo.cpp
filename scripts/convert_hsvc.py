@@ -1,4 +1,4 @@
-# turns hsvc voices (.pth) and the two models every voice shares (spin v2 and hspe) into the ggufs runo-server loads
+# turns hsvc voices (.pth) and the models every voice shares (spin v2, hspe and rmvpe) into the ggufs runo-server loads
 import argparse
 import json
 from pathlib import Path
@@ -166,6 +166,40 @@ def convert_shared(spin, hspe, dst):
     close(w, dst)
 
 
+def htk_basis(mels, n_fft, rate, low, high):
+    bins = np.linspace(0.0, rate / 2, n_fft // 2 + 1)
+    edges = 700.0 * (10.0 ** (np.linspace(2595.0 * np.log10(1 + low / 700.0), 2595.0 * np.log10(1 + high / 700.0), mels + 2) / 2595.0) - 1.0)
+    up = (bins - edges[:-2, None]) / (edges[1:-1] - edges[:-2])[:, None]
+    down = (edges[2:, None] - bins) / (edges[2:] - edges[1:-1])[:, None]
+    return np.maximum(0.0, np.minimum(up, down)) * (2.0 / (edges[2:] - edges[:-2]))[:, None]
+
+
+def convert_rmvpe(src, dst):
+    sd = {k: v.float().numpy() for k, v in torch.load(src, map_location="cpu", weights_only=True).items()}
+    w, half, full = writer(dst, "hsvc-rmvpe")
+    w.add_string("general.license", "mit")
+    w.add_string("hsvc.attribution", "RMVPE pitch model, github.com/Dream-High/RMVPE, weights from lj1995/VoiceConversionWebUI")
+    full("mel", htk_basis(128, 1024, 16000, 30.0, 8000.0))
+    for d, side in (("", "fwd"), ("_reverse", "bwd")):
+        gru = lambda k: sd.pop(f"fc.0.gru.{k}_l0{d}")
+        ih, hh = gru("bias_ih"), gru("bias_hh")
+        n = len(ih) // 3
+        half(f"gru.{side}.w", gru("weight_ih"))
+        full(f"gru.{side}.r", gru("weight_hh"))
+        full(f"gru.{side}.b", np.concatenate([ih[: 2 * n] + hh[: 2 * n], ih[2 * n :], hh[2 * n :]]))
+    half("out.weight", sd.pop("fc.1.weight"))
+    full("out.bias", sd.pop("fc.1.bias"))
+    for key in [k for k in sd if k.endswith(".running_var")]:
+        p = key[: -len(".running_var")]
+        scale = sd.pop(p + ".weight") / np.sqrt(sd.pop(key) + 1e-5)
+        full(p + ".scale", scale)
+        full(p + ".shift", sd.pop(p + ".bias") - sd.pop(p + ".running_mean") * scale)
+        sd.pop(p + ".num_batches_tracked", None)
+    for key, value in sd.items():
+        (half if value.ndim == 4 else full)(key, value)
+    close(w, dst)
+
+
 def main():
     p = argparse.ArgumentParser(description="hsvc voices and their shared models to gguf")
     sub = p.add_subparsers(dest="kind", required=True)
@@ -177,9 +211,14 @@ def main():
     s.add_argument("spin", type=Path)
     s.add_argument("hspe", type=Path)
     s.add_argument("dst", type=Path)
+    r = sub.add_parser("rmvpe")
+    r.add_argument("src", type=Path)
+    r.add_argument("dst", type=Path)
     a = p.parse_args()
     if a.kind == "voice":
         convert_voice(a.src, a.dst, a.name)
+    elif a.kind == "rmvpe":
+        convert_rmvpe(a.src, a.dst)
     else:
         convert_shared(a.spin, a.hspe, a.dst)
 

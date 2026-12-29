@@ -10,6 +10,7 @@ Parts of it come from other projects and keep their own licenses, copies are in 
 - src/engines/flash/flash/lm.cpp is adapted from their src/cpp/tools/acemusic-lm.cpp, and src/engines/flash/flash/song.cpp ports their acemusic/lm and timeline code (Apache-2.0).
 - src/engines/ace/stem-fission.h ports https://github.com/facebookresearch/stem-fission (MIT, Copyright (c) Meta Platforms, Inc. and affiliates), its audio encoder is derived from PupuM2D (MIT, Copyright (c) 2026 PupuM2D contributors), see licenses/stem-fission.LICENSE.
 - src/engines/hsvc ports the inference code of https://github.com/IAHispano/HSVC (MIT, Copyright (c) 2026 AI Hispano), see licenses/hsvc.LICENSE.
+- src/engines/hsvc/rmvpe.h runs the RMVPE model of https://github.com/Dream-High/RMVPE (Apache-2.0).
 - third_party/llama.cpp is llama.cpp and ggml (MIT), see third_party/llama.cpp/LICENSE.
 - The Linux CUDA download also carries libcudart, libcublas and libcublasLt from the NVIDIA CUDA Toolkit, unchanged and under NVIDIA's own license, see licenses/NVIDIA-CUDA.EULA.txt in that download.
 
