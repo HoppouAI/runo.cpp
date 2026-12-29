@@ -20,6 +20,7 @@ This is the engine behind [Runo](https://github.com/HoppouAI/Runo), our music ap
 | **ACE-Step 1.5** | Text to music, the composer LM, repaint and covers, understand and align, and stem separation and dereverb with BS-RoFormer or Meta's Stem Fission. | 6 GB and up |
 | **YuE2** | Writes a lead sheet and sings it. Comes with the SheetSage2 and SheetSage2-Refined transcribers, the YuE2 VAE and the audio tokenizers. | 8 GB for 3B, 10 GB or more for FTW 4.6B |
 | **Lyrics aligner** | Places each lyric line on a finished song, so lyrics can follow along while it plays. | small, fits next to the others |
+| **Voice conversion** | Sings a vocal again with a voice you trained in HSVC. It keeps the melody, timing and words of the take you give it. | about 1.2 GB |
 
 An engine only starts when you give it models, so you can run just the one you want.
 
@@ -125,6 +126,8 @@ Composer LoRAs get mixed into the weights when a song asks for one, so songs wit
 | `--flash-helper-gpu <n>`, `--yue2-helper-gpu <n>` | Puts that engine's decoders, encoders and transcriber on the n-th card, the language models stay where they are |
 | `--flash-helper-device <name>`, `--yue2-helper-device <name>` | Same, by device name |
 | `--lyrics-model <gguf>` | Loads the lyrics aligner |
+| `--voice-models <dir>` | Folder with `hsvc-shared.gguf` and your voices, one gguf each |
+| `--voice-gpu <n>` | Puts voice conversion on the n-th card |
 | `--flash-memory keep\|fit\|low` | Keep both Flash models in memory, take turns when they do not fit, or keep one at a time |
 | `--flash-prewarm`, `--flash-idle-unload <sec>` | Load Flash at startup, unload it after it sits idle |
 
@@ -141,6 +144,9 @@ The server routes:
 | `GET /logs`, `GET /<engine>/logs` | Stream the log of the whole server or one engine |
 | `WS /jobs/ws?engine=flash&id=a,b` | Status of the given jobs about 4 times a second until they end |
 | `POST /lyrics/align` | Takes raw f32 mono 16 kHz audio and the lyric lines, returns where each line starts and ends |
+| `POST /voice/convert` | Takes raw f32 audio and a voice, returns the vocal sung by that voice as a 48 kHz wav |
+| `GET /voice/status` | Every voice in the folder, and how far the current conversion is |
+| `POST /voice/models` | Points it at another folder, `{"path": "..."}` |
 
 Each engine's own routes sit under its prefix:
 
@@ -149,6 +155,14 @@ Each engine's own routes sit under its prefix:
 | `/flash` | `synth`, `job`, `describe`, `tokenize`, `encode`, `score`, `dehiss`, `props`, `unload` |
 | `/ace` | `synth`, `job`, `lm`, `understand`, `align`, `separate`, `vae`, `props` |
 | `/yue2` | `synth`, `job`, `lm`, `transcribe`, `tokenize`, `vae`, `props` |
+
+`/voice/convert` takes a multipart body with an `audio` part and a `request` part:
+
+```json
+{ "voice": "my-voice", "rate": 48000, "channels": 2, "pitch": 0, "index": 0, "breath": 1, "seed": 0, "format": "wav", "keep": false }
+```
+
+`voice` is the file name without `.gguf`. `pitch` is in semitones. `index` goes from 0 to 1 and pulls the pronunciation toward the takes the voice was trained on. `breath` is the level of the noise part. `keep` leaves the models loaded for the next one. Give it a dry vocal on its own, not a full mix.
 
 Jobs work the same way everywhere: post to `synth`, get an id back, then poll `job?id=` or watch the websocket. While an engine is still loading its routes answer 503 with its state, so you can poll `/<engine>/health` until it is ready.
 
@@ -162,6 +176,7 @@ The `scripts` folder turns the original checkpoints into the gguf files the serv
 | `convert_ms2_encoder.py` | The MS2 latent encoder Flash uses to hear real songs |
 | `convert_hissyfilter.py` | Flash's optional hiss filter |
 | `convert_stem_fission.py` | Stem Fission Small, Large and dereverb as F16, Q8 or Q4 |
+| `convert_hsvc.py` | `voice` turns a trained HSVC voice (`.pth`) into a gguf, `shared` makes the one file every voice needs from SpIn v2 and HSPE |
 
 ## Credits
 
@@ -182,6 +197,7 @@ runo.cpp only exists because of these projects:
 | [MS2 Latent Encoder](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-MS2-Latent-Encoder) | mcnameface | Apache-2.0 code, Flash license weights | The encoder Flash prefers |
 | [Hissyfilter](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-hissyfilter) | mcnameface | Apache-2.0 code, Flash license weights | The optional hiss filter |
 | [w2v-bert-2.0-music-lyrics-ctc](https://huggingface.co/mrfakename/w2v-bert-2.0-music-lyrics-ctc) | mrfakename, from Meta's [w2v-bert-2.0](https://huggingface.co/facebook/w2v-bert-2.0) | MIT | The lyrics aligner |
+| [HSVC](https://github.com/IAHispano/HSVC), [HSPE](https://huggingface.co/IAHispano/HSPE) | IAHispano | MIT code, HSPE weights non commercial | The voice conversion our port follows, and its pitch model |
 | [BS-RoFormer](https://github.com/lucidrains/BS-RoFormer) | Phil Wang, the UVR and MSST communities | MIT | Stem separation and its checkpoints |
 | [Stem Fission](https://github.com/facebookresearch/stem-fission) | Meta, with an audio encoder from [PupuM2D](https://github.com/sizigi/PupuM2D) | MIT | Stem separation and dereverb |
 | [cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [yyjson](https://github.com/ibireme/yyjson), [minimp3](https://github.com/lieff/minimp3), [dr_libs](https://github.com/mackron/dr_libs) | their authors | MIT and similar | The server, json, mp3 and wav handling |
@@ -199,4 +215,5 @@ Model weights keep their own licenses, so read them before you ship anything:
 | ACE Music v1 Flash | ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved. Anything you put in front of people has to show "ACE Music" linked to https://acemusic.ai, and a hosted service whose main purpose is music generation needs a separate license from them. |
 | YuE2 and SheetSage2 | Non commercial (CC BY-NC 4.0 or similar) |
 | YuE2-RS-FTW-4.6B | [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). Non commercial, and merges or fine-tunes made from it have to keep the same license |
+| HSVC voices and the HSPE pitch model | Non commercial. The voices start from a base model trained partly on non commercial recordings |
 | Everything else | See the credits table above |
