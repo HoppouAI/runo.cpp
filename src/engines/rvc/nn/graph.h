@@ -42,7 +42,7 @@ private:
     static bool plain_blas(Device & dev) {
         if (std::string(ggml_backend_name(dev.gpu)).rfind("CUDA", 0) != 0) return false;
         const std::string card = ggml_backend_dev_description(ggml_backend_get_device(dev.gpu));
-        for (const char * old : {"V100", "GV100", "TITAN V", "TITAN X", "GTX 9", "GTX 10", "P100", "P40", "P4"})
+        for (const char * old : {"V100", "PG50", "TITAN V", "TITAN X", "GTX 9", "GTX 10", "P100", "P40", "P4"})
             if (card.find(old) != std::string::npos) return true;
         return false;
     }
