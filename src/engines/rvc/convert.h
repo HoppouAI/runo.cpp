@@ -1,6 +1,7 @@
 // rvc: sings one recording again with an rvc voice, ported from RVC.cpp
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>

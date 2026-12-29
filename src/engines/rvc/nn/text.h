@@ -1,6 +1,7 @@
 // {} filled in left to right, gcc 11 has no std::format
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <string_view>
 
