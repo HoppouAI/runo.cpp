@@ -162,7 +162,7 @@ Each engine's own routes sit under its prefix:
 { "voice": "my-voice", "rate": 48000, "channels": 2, "pitch": 0, "index": 0, "breath": 1, "seed": 0, "format": "wav", "keep": false }
 ```
 
-`voice` is the file name without `.gguf`. `pitch` is in semitones. `index` goes from 0 to 1 and pulls the pronunciation toward the takes the voice was trained on. `breath` is the level of the noise part. `keep` leaves the models loaded for the next one. Give it a dry vocal on its own, not a full mix.
+`voice` is the file name without `.gguf`. To use a voice from somewhere else, send its full path as `file` and the path of `hsvc-shared.gguf` as `shared` instead. `pitch` is in semitones. `index` goes from 0 to 1 and pulls the pronunciation toward the takes the voice was trained on. `breath` is the level of the noise part. `keep` leaves the models loaded for the next one. Give it a dry vocal on its own, not a full mix.
 
 Jobs work the same way everywhere: post to `synth`, get an id back, then poll `job?id=` or watch the websocket. While an engine is still loading its routes answer 503 with its state, so you can poll `/<engine>/health` until it is ready.
 

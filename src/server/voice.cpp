@@ -23,13 +23,15 @@ struct Loaded {
     std::unique_ptr<hsvc::Device> device;
     std::unique_ptr<hsvc::Shared> shared;
     std::unique_ptr<hsvc::Voice>  voice;
-    std::string                   file;
+    std::string                   file, base, where;
 
     void drop() {
         voice.reset();
         shared.reset();
         device.reset();
         file.clear();
+        base.clear();
+        where.clear();
     }
 };
 
@@ -64,6 +66,11 @@ std::string utf8(const fs::path & p) {
     return std::string(s.begin(), s.end());
 }
 
+Entry read_voice(const fs::path & path) {
+    hsvc::Weights head(utf8(path), "hsvc-voice", nullptr);
+    return { path, utf8(path.stem()), head.text("hsvc.name"), head.texts("hsvc.speakers"), head.has("index.bank"), head.u32("hsvc.epoch"), head.u32("hsvc.step") };
+}
+
 // the kind of model a gguf holds is in its header, anything else in the folder is skipped
 Library scan() {
     std::string dir;
@@ -77,8 +84,7 @@ Library scan() {
     for (const auto & f : fs::directory_iterator(fs::u8path(dir), ec)) {
         if (f.path().extension() != ".gguf") continue;
         try {
-            hsvc::Weights head(utf8(f.path()), "hsvc-voice", nullptr);
-            out.voices.push_back({ f.path(), utf8(f.path().stem()), head.text("hsvc.name"), head.texts("hsvc.speakers"), head.has("index.bank"), head.u32("hsvc.epoch"), head.u32("hsvc.step") });
+            out.voices.push_back(read_voice(f.path()));
             continue;
         } catch (const std::exception &) {
         }
@@ -142,15 +148,18 @@ std::string wav_file(const std::vector<float> & x) {
     return out;
 }
 
-void load(const Library & lib, const Entry & pick) {
-    if (!g_model.device) g_model.device = std::make_unique<hsvc::Device>(g_device);
-    const std::string file = utf8(pick.path);
+void load(const Library & lib, const Entry & pick, const std::string & where) {
+    const std::string file = utf8(pick.path), base = utf8(lib.shared);
+    if (g_model.where != where || g_model.base != base) g_model.drop();
+    if (!g_model.device) g_model.device = std::make_unique<hsvc::Device>(where);
+    g_model.where = where;
+    g_model.base  = base;
     if (g_model.shared && g_model.file == file) return;
     std::error_code ec;
     const size_t    need = (g_model.shared ? 0 : (size_t) fs::file_size(lib.shared, ec)) + (size_t) fs::file_size(pick.path, ec);
     g_model.voice.reset();
-    if (g_device != "CPU") runo::memory_make_room("voice", need + ((size_t) 1024 << 20), g_device);
-    if (!g_model.shared) g_model.shared = std::make_unique<hsvc::Shared>(utf8(lib.shared), *g_model.device);
+    if (where != "CPU") runo::memory_make_room("voice", need + ((size_t) 1024 << 20), where);
+    if (!g_model.shared) g_model.shared = std::make_unique<hsvc::Shared>(base, *g_model.device);
     g_model.voice = std::make_unique<hsvc::Voice>(file, *g_model.device);
     g_model.file  = file;
     g_loaded      = true;
@@ -174,12 +183,15 @@ void convert(const httplib::Request & req, httplib::Response & res) {
         return;
     }
     hsvc::Options opt;
-    std::string   want, format;
+    std::string   want, format, file, shared, where;
     int           rate = 0, channels = 0;
     bool          keep = false;
     try {
         want        = body.value("voice", "");
-        format      = body.value("format", "wav");
+        file        = body.value("file", "");
+        shared      = body.value("shared", "");
+        where       = body.value("device", g_device);
+        format     = body.value("format", "wav");
         rate        = body.value("rate", 48000);
         channels    = body.value("channels", 1);
         keep        = body.value("keep", false);
@@ -196,8 +208,18 @@ void convert(const httplib::Request & req, httplib::Response & res) {
         reply(res, 400, { { "error", "rate has to be 8000 to 192000, channels 1 or 2 and format wav or f32" } });
         return;
     }
-    const Library lib  = scan();
-    const auto    pick = std::find_if(lib.voices.begin(), lib.voices.end(), [&](const Entry & v) { return v.id == want || (want.empty() && lib.voices.size() == 1); });
+    Library         lib = file.empty() || shared.empty() ? scan() : Library{};
+    std::error_code ec;
+    if (!shared.empty()) lib.shared = fs::is_regular_file(fs::u8path(shared), ec) ? fs::u8path(shared) : fs::path();
+    if (!file.empty()) {
+        lib.voices.clear();
+        try {
+            lib.voices.push_back(read_voice(fs::u8path(file)));
+        } catch (const std::exception &) {
+        }
+        want.clear();
+    }
+    const auto pick = std::find_if(lib.voices.begin(), lib.voices.end(), [&](const Entry & v) { return v.id == want || (want.empty() && lib.voices.size() == 1); });
     if (lib.shared.empty() || pick == lib.voices.end()) {
         reply(res, 404, { { "error", lib.shared.empty() ? "the voice models are not installed" : "no voice called " + want } });
         return;
@@ -222,7 +244,7 @@ void convert(const httplib::Request & req, httplib::Response & res) {
         const auto   t0      = std::chrono::steady_clock::now();
         const double seconds = (double) pcm.size() / rate;
         tell("loading", 0);
-        load(lib, *pick);
+        load(lib, *pick, where.empty() ? "CPU" : where);
         const std::vector<float> out  = hsvc::convert(*g_model.device, *g_model.shared, *g_model.voice, std::move(pcm), rate, opt);
         const double             took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         fprintf(stderr, "[voice] %.0f s of audio as %s in %.2f s\n", seconds, pick->id.c_str(), took);
@@ -273,7 +295,7 @@ void add_routes(httplib::Server & svr) {
         }
         reply(res, 200, status());
     });
-    // multipart: audio is raw f32 pcm, request is {"voice", "rate", "channels", "pitch", "index", "breath", "speaker", "seed", "format", "keep"}
+    // multipart: audio is raw f32 pcm, request is {"voice" or "file" plus "shared", "device", "rate", "channels", "pitch", "index", "breath", "speaker", "seed", "format", "keep"}
     svr.Post("/voice/convert", convert);
 }
 
