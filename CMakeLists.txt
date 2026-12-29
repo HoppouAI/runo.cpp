@@ -136,8 +136,17 @@ target_include_directories(runo-flash PRIVATE ${FLASH_DIR} ${FLASH_DIR}/acemusic
 target_link_libraries(runo-flash PUBLIC llama-common llama)
 runo_engine(runo-flash)
 
+# rvc voices, on the same device code as hsvc
+add_library(runo-rvc STATIC
+    src/engines/rvc/convert.cpp src/engines/rvc/audio/envelope.cpp src/engines/rvc/audio/filters.cpp src/engines/rvc/infer/f0_tools.cpp
+    src/engines/rvc/infer/retrieval.cpp src/engines/rvc/models/flow.cpp src/engines/rvc/models/harmonic_source.cpp
+    src/engines/rvc/models/nsf_hifigan.cpp src/engines/rvc/models/refinegan.cpp src/engines/rvc/models/synthesizer.cpp
+    src/engines/rvc/models/text_encoder.cpp src/engines/rvc/models/voice_config.cpp src/engines/rvc/nn/ops.cpp src/engines/rvc/nn/weights.cpp)
+target_include_directories(runo-rvc PRIVATE src/engines/rvc)
+runo_engine(runo-rvc)
+
 add_executable(runo-server src/server/main.cpp src/server/logs.cpp src/server/lyrics.cpp src/server/voice.cpp)
-target_link_libraries(runo-server PRIVATE runo-ace runo-yue2 runo-flash)
+target_link_libraries(runo-server PRIVATE runo-ace runo-yue2 runo-flash runo-rvc)
 runo_engine(runo-server)
 if(WIN32)
     target_link_libraries(runo-server PRIVATE ws2_32)

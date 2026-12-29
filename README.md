@@ -20,7 +20,7 @@ This is the engine behind [Runo](https://github.com/HoppouAI/Runo), our music ap
 | **ACE-Step 1.5** | Text to music, the composer LM, repaint and covers, understand and align, and stem separation and dereverb with BS-RoFormer or Meta's Stem Fission. | 6 GB and up |
 | **YuE2** | Writes a lead sheet and sings it. Comes with the SheetSage2 and SheetSage2-Refined transcribers, the YuE2 VAE and the audio tokenizers. | 8 GB for 3B, 10 GB or more for FTW 4.6B |
 | **Lyrics aligner** | Places each lyric line on a finished song, so lyrics can follow along while it plays. | small, fits next to the others |
-| **Voice conversion** | Sings a vocal again with a voice you trained in HSVC. It keeps the melody, timing and words of the take you give it. | about 1.2 GB |
+| **Voice conversion** | Sings a vocal again with a trained voice, HSVC and RVC (v1 and v2) both work. It keeps the melody, timing and words of the take you give it. | about 1.2 GB |
 
 An engine only starts when you give it models, so you can run just the one you want.
 
@@ -126,7 +126,7 @@ Composer LoRAs get mixed into the weights when a song asks for one, so songs wit
 | `--flash-helper-gpu <n>`, `--yue2-helper-gpu <n>` | Puts that engine's decoders, encoders and transcriber on the n-th card, the language models stay where they are |
 | `--flash-helper-device <name>`, `--yue2-helper-device <name>` | Same, by device name |
 | `--lyrics-model <gguf>` | Loads the lyrics aligner |
-| `--voice-models <dir>` | Folder with `hsvc-shared.gguf`, `hsvc-rmvpe.gguf` and your voices, one gguf each |
+| `--voice-models <dir>` | Folder with `hsvc-shared.gguf`, `hsvc-rmvpe.gguf`, `rvc-contentvec.gguf` and your voices, one gguf each |
 | `--voice-gpu <n>` | Puts voice conversion on the n-th card |
 | `--flash-memory keep\|fit\|low` | Keep both Flash models in memory, take turns when they do not fit, or keep one at a time |
 | `--flash-prewarm`, `--flash-idle-unload <sec>` | Load Flash at startup, unload it after it sits idle |
@@ -164,6 +164,8 @@ Each engine's own routes sit under its prefix:
 
 `voice` is the file name without `.gguf`. To use a voice from somewhere else, send its full path as `file` and the path of `hsvc-shared.gguf` as `shared` instead. `pitch` is in semitones. `index` goes from 0 to 1 and pulls the pronunciation toward the takes the voice was trained on. `breath` is the level of the noise part. The melody is found with RMVPE when `hsvc-rmvpe.gguf` is next to `hsvc-shared.gguf`, and with the smaller HSPE when it is not. `pitch_model` picks one of them, `rmvpe` or `hspe`. `keep` leaves the models loaded for the next one. Give it a dry vocal on its own, not a full mix.
 
+The voice file itself says if it is HSVC or RVC, the request is the same. RVC voices need `hsvc-rmvpe.gguf` and the content model they were trained with, which is `rvc-contentvec.gguf` for most of them and the SpIn v2 inside `hsvc-shared.gguf` for the rest. They skip `breath` and `pitch_model` and take two more settings: `protect` goes from 0 to 0.5 and keeps the index away from breaths and consonants, lower protects more. `loudness` goes from 0 to 1 and makes the volume follow your take. `index` starts at 0.75 for them. Runo makes the gguf from a `.pth` and its `.index` when you add the voice there.
+
 Jobs work the same way everywhere: post to `synth`, get an id back, then poll `job?id=` or watch the websocket. While an engine is still loading its routes answer 503 with its state, so you can poll `/<engine>/health` until it is ready.
 
 ## Converting models
@@ -176,6 +178,7 @@ The `scripts` folder turns the original checkpoints into the gguf files the serv
 | `convert_ms2_encoder.py` | The MS2 latent encoder Flash uses to hear real songs |
 | `convert_hissyfilter.py` | Flash's optional hiss filter |
 | `convert_stem_fission.py` | Stem Fission Small, Large and dereverb as F16, Q8 or Q4 |
+| `convert_rvc.py` | `rvc-contentvec.gguf`, the content model most RVC voices use |
 | `convert_hsvc.py` | `voice` turns a trained HSVC voice (`.pth`) into a gguf, `shared` makes the one file every voice needs from SpIn v2 and HSPE, `rmvpe` makes the better pitch model from `rmvpe.pt` |
 
 ## Credits
@@ -198,6 +201,8 @@ runo.cpp only exists because of these projects:
 | [Hissyfilter](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-hissyfilter) | mcnameface | Apache-2.0 code, Flash license weights | The optional hiss filter |
 | [w2v-bert-2.0-music-lyrics-ctc](https://huggingface.co/mrfakename/w2v-bert-2.0-music-lyrics-ctc) | mrfakename, from Meta's [w2v-bert-2.0](https://huggingface.co/facebook/w2v-bert-2.0) | MIT | The lyrics aligner |
 | [HSVC](https://github.com/IAHispano/HSVC), [HSPE](https://huggingface.co/IAHispano/HSPE) | IAHispano | MIT code, HSPE weights non commercial | The voice conversion our port follows, and its small pitch model |
+| [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI), [Applio](https://github.com/IAHispano/Applio) | RVC-Project, IAHispano | MIT | What our RVC port follows |
+| [ContentVec](https://github.com/auspicious3000/contentvec) | Kaizhi Qian and others | MIT | Hears what is sung for RVC voices |
 | [RMVPE](https://github.com/Dream-High/RMVPE) | Haojie Wei and others, weights from [lj1995](https://huggingface.co/lj1995/VoiceConversionWebUI) | Apache-2.0 code, weights shared as MIT | Finds the melody for voice conversion |
 | [BS-RoFormer](https://github.com/lucidrains/BS-RoFormer) | Phil Wang, the UVR and MSST communities | MIT | Stem separation and its checkpoints |
 | [Stem Fission](https://github.com/facebookresearch/stem-fission) | Meta, with an audio encoder from [PupuM2D](https://github.com/sizigi/PupuM2D) | MIT | Stem separation and dereverb |

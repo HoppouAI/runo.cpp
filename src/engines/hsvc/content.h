@@ -33,8 +33,8 @@ struct Content {
         return out;
     }
 
-  private:
-    std::vector<float> window(Device & dev, const float * wav, size_t samples, int frames) const {
+    // stops after the given layer, project adds the 256 wide head that first generation rvc voices use
+    std::vector<float> window(Device & dev, const float * wav, size_t samples, int frames, int depth = 0, bool project = false) const {
         Graph          g(dev);
         ggml_context * c   = g.ctx;
         auto           lin = [&](ggml_tensor * x, const std::string & n) { return g.linear(x, w.get("content." + n + ".weight"), w.get("content." + n + ".bias")); };
@@ -68,7 +68,7 @@ struct Content {
         pos = g.swap(ggml_cont(c, ggml_view_2d(c, pos, frames, hidden, pos->nb[1], 0)));
         h   = ln(ggml_add(c, h, ggml_gelu_erf(c, ggml_add(c, pos, w.get("content.pos.bias")))), "norm");
         const int d = hidden / heads;
-        for (int i = 0; i < layers; i++) {
+        for (int i = 0; i < (depth > 0 ? std::min(depth, layers) : layers); i++) {
             const std::string p = "layer." + std::to_string(i) + ".";
             ggml_tensor *     q = ggml_permute(c, ggml_reshape_3d(c, lin(h, p + "q"), d, heads, frames), 0, 2, 1, 3);
             ggml_tensor *     e = ggml_permute(c, ggml_reshape_3d(c, lin(h, p + "k"), d, heads, frames), 0, 2, 1, 3);
@@ -78,6 +78,7 @@ struct Content {
             h                   = ln(ggml_add(c, h, lin(a, p + "o")), p + "attn_norm");
             h                   = ln(ggml_add(c, h, lin(ggml_gelu_erf(c, lin(h, p + "up")), p + "down")), p + "ffn_norm");
         }
+        if (project) h = lin(h, "final");
         g.run({ h });
         return Graph::read(h);
     }

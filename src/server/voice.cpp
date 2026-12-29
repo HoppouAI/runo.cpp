@@ -3,6 +3,7 @@
 #include "memory.h"
 
 #include "../engines/hsvc/convert.h"
+#include "../engines/rvc/convert.h"
 
 #include <nlohmann/json.hpp>
 
@@ -20,14 +21,22 @@ namespace runo::voice {
 namespace {
 
 struct Loaded {
-    std::unique_ptr<hsvc::Device> device;
-    std::unique_ptr<hsvc::Shared> shared;
-    std::unique_ptr<hsvc::Voice>  voice;
-    std::string                   file, base, pitch, where;
+    std::unique_ptr<hsvc::Device>  device;
+    std::unique_ptr<hsvc::Shared>  shared;
+    std::unique_ptr<hsvc::Voice>   voice;
+    std::unique_ptr<rvc::Listener> ears;
+    std::unique_ptr<rvc::Voice>    rvc;
+    std::string                    file, base, pitch, where;
+
+    size_t bytes() const {
+        return (shared ? shared->bytes() : 0) + (voice ? voice->w.bytes() : 0) + (ears ? ears->bytes() : 0) + (rvc ? rvc->bytes() : 0);
+    }
 
     void drop() {
         voice.reset();
         shared.reset();
+        rvc.reset();
+        ears.reset();
         device.reset();
         file.clear();
         base.clear();
@@ -42,6 +51,8 @@ struct Entry {
     std::vector<std::string> speakers;
     bool                     indexed = false;
     int                      epoch = 0, step = 0;
+    bool                     rvc = false;
+    std::string              embedder;
 };
 
 struct Library {
@@ -62,11 +73,19 @@ Now               g_now;
 std::atomic<bool> g_loaded{ false };
 Loaded            g_model;
 
-// sits next to the shared model
-fs::path pitch_file(const fs::path & shared) {
+// these sit next to the shared model
+fs::path beside(const fs::path & shared, const char * name) {
     std::error_code ec;
-    const fs::path  p = shared.parent_path() / "hsvc-rmvpe.gguf";
+    const fs::path  p = shared.parent_path() / name;
     return !shared.empty() && fs::is_regular_file(p, ec) ? p : fs::path();
+}
+
+fs::path pitch_file(const fs::path & shared) { return beside(shared, "hsvc-rmvpe.gguf"); }
+
+// rvc voices bring their own idea of what to listen with
+fs::path content_file(const Entry & voice, const fs::path & shared) {
+    if (voice.embedder == "spin-v2") return shared;
+    return voice.embedder == "contentvec" ? beside(shared, "rvc-contentvec.gguf") : fs::path();
 }
 
 std::string utf8(const fs::path & p) {
@@ -75,6 +94,12 @@ std::string utf8(const fs::path & p) {
 }
 
 Entry read_voice(const fs::path & path) {
+    if (rvc::is_voice(utf8(path))) {
+        const rvc::Info i = rvc::read_info(utf8(path));
+        Entry           e{ path, utf8(path.stem()), i.name, {}, i.indexed, i.epoch, i.step, true, i.embedder };
+        for (int k = 0; k < std::min(i.speakers, 256); k++) e.speakers.push_back(std::to_string(k));
+        return e;
+    }
     hsvc::Weights head(utf8(path), "hsvc-voice", nullptr);
     return { path, utf8(path.stem()), head.text("hsvc.name"), head.texts("hsvc.speakers"), head.has("index.bank"), head.u32("hsvc.epoch"), head.u32("hsvc.step") };
 }
@@ -115,9 +140,9 @@ json status() {
     const Library lib = scan();
     json          list = json::array();
     for (const Entry & v : lib.voices)
-        list.push_back({ { "id", v.id }, { "name", v.name }, { "speakers", v.speakers }, { "indexed", v.indexed }, { "epoch", v.epoch }, { "step", v.step } });
+        list.push_back({ { "id", v.id }, { "name", v.name }, { "kind", v.rvc ? "rvc" : "hsvc" }, { "speakers", v.speakers }, { "indexed", v.indexed }, { "epoch", v.epoch }, { "step", v.step } });
     std::lock_guard<std::mutex> lock(g_info);
-    json r = { { "available", !lib.shared.empty() && !lib.voices.empty() }, { "shared", !lib.shared.empty() }, { "pitch", pitch_file(lib.shared).empty() ? "hspe" : "rmvpe" }, { "loaded", g_loaded.load() }, { "models", g_dir }, { "voices", list }, { "busy", g_now.busy } };
+    json r = { { "available", !lib.shared.empty() && !lib.voices.empty() }, { "shared", !lib.shared.empty() }, { "pitch", pitch_file(lib.shared).empty() ? "hspe" : "rmvpe" }, { "rvc", !beside(lib.shared, "rvc-contentvec.gguf").empty() && !pitch_file(lib.shared).empty() }, { "loaded", g_loaded.load() }, { "models", g_dir }, { "voices", list }, { "busy", g_now.busy } };
     if (g_now.busy) r["job"] = { { "voice", g_now.voice }, { "stage", g_now.stage }, { "progress", g_now.done } };
     return r;
 }
@@ -157,22 +182,31 @@ std::string wav_file(const std::vector<float> & x) {
 }
 
 void load(const Library & lib, const Entry & pick, const fs::path & better, const std::string & where) {
-    const std::string file = utf8(pick.path), base = utf8(lib.shared), pitch = utf8(better);
+    const fs::path    ground = pick.rvc ? content_file(pick, lib.shared) : lib.shared;
+    const std::string file = utf8(pick.path), base = (pick.rvc ? "rvc " : "") + utf8(ground), pitch = utf8(better);
     if (g_model.where != where || g_model.base != base || g_model.pitch != pitch) g_model.drop();
     if (!g_model.device) g_model.device = std::make_unique<hsvc::Device>(where);
     g_model.where = where;
     g_model.base  = base;
     g_model.pitch = pitch;
-    if (g_model.shared && g_model.file == file) return;
+    if (g_model.file == file) return;
     std::error_code ec;
-    const size_t    need = (g_model.shared ? 0 : (size_t) fs::file_size(lib.shared, ec) + (better.empty() ? 0 : (size_t) fs::file_size(better, ec))) + (size_t) fs::file_size(pick.path, ec);
+    const bool      ready = g_model.shared || g_model.ears;
+    const size_t    need = (ready ? 0 : (size_t) fs::file_size(ground, ec) + (better.empty() ? 0 : (size_t) fs::file_size(better, ec))) + (size_t) fs::file_size(pick.path, ec);
     g_model.voice.reset();
+    g_model.rvc.reset();
+    g_model.file.clear();
     if (where != "CPU") runo::memory_make_room("voice", need + ((size_t) 1024 << 20), where);
-    if (!g_model.shared) g_model.shared = std::make_unique<hsvc::Shared>(base, pitch, *g_model.device);
-    g_model.voice = std::make_unique<hsvc::Voice>(file, *g_model.device);
+    if (pick.rvc) {
+        if (!g_model.ears) g_model.ears = std::make_unique<rvc::Listener>(utf8(ground), pick.embedder == "spin-v2", pitch, *g_model.device);
+        g_model.rvc = std::make_unique<rvc::Voice>(file, *g_model.device);
+    } else {
+        if (!g_model.shared) g_model.shared = std::make_unique<hsvc::Shared>(base, pitch, *g_model.device);
+        g_model.voice = std::make_unique<hsvc::Voice>(file, *g_model.device);
+    }
     g_model.file  = file;
     g_loaded      = true;
-    fprintf(stderr, "[voice] loaded %s on %s with %s pitch (%.0f MB)\n", pick.id.c_str(), ggml_backend_name(g_model.device->gpu), pitch.empty() ? "hspe" : "rmvpe", (double) (g_model.shared->bytes() + g_model.voice->w.bytes()) / 1048576.0);
+    fprintf(stderr, "[voice] loaded %s on %s with %s pitch (%.0f MB)\n", pick.id.c_str(), ggml_backend_name(g_model.device->gpu), pitch.empty() ? "hspe" : "rmvpe", (double) g_model.bytes() / 1048576.0);
 }
 
 void unload() {
@@ -192,6 +226,7 @@ void convert(const httplib::Request & req, httplib::Response & res) {
         return;
     }
     hsvc::Options opt;
+    rvc::Options  own;
     std::string   want, format, file, shared, where, pitch;
     int           rate = 0, channels = 0;
     bool          keep = false;
@@ -210,6 +245,12 @@ void convert(const httplib::Request & req, httplib::Response & res) {
         opt.breath  = std::clamp(body.value("breath", 1.0f), 0.0f, 2.0f);
         opt.index   = std::clamp(body.value("index", 0.0f), 0.0f, 1.0f);
         opt.seed    = body.value("seed", (uint64_t) 0);
+        own.speaker  = opt.speaker;
+        own.pitch    = opt.pitch;
+        own.seed     = opt.seed;
+        own.index    = std::clamp(body.value("index", 0.75f), 0.0f, 1.0f);
+        own.protect  = std::clamp(body.value("protect", 0.33f), 0.0f, 0.5f);
+        own.loudness = std::clamp(body.value("loudness", 0.0f), 0.0f, 1.0f);
     } catch (const json::exception &) {
         reply(res, 400, { { "error", "a setting in the request has the wrong type" } });
         return;
@@ -243,6 +284,11 @@ void convert(const httplib::Request & req, httplib::Response & res) {
         reply(res, 404, { { "error", "hsvc-rmvpe.gguf is not next to hsvc-shared.gguf" } });
         return;
     }
+    if (pick->rvc && (better.empty() || content_file(*pick, lib.shared).empty())) {
+        const bool known = pick->embedder == "contentvec" || pick->embedder == "spin-v2";
+        reply(res, known ? 404 : 422, { { "error", known ? "the models for rvc voices are not installed" : "this voice was trained with the " + pick->embedder + " content model, only contentvec and spin-v2 work" } });
+        return;
+    }
     if (opt.speaker < 0 || opt.speaker >= (int) std::max<size_t>(1, pick->speakers.size())) {
         reply(res, 400, { { "error", "that voice has no such speaker" } });
         return;
@@ -259,18 +305,23 @@ void convert(const httplib::Request & req, httplib::Response & res) {
     };
     opt.progress  = tell;
     opt.cancelled = [&] { return req.is_connection_closed && req.is_connection_closed(); };
+    own.progress  = opt.progress;
+    own.cancelled = opt.cancelled;
     try {
         const auto   t0      = std::chrono::steady_clock::now();
         const double seconds = (double) pcm.size() / rate;
         tell("loading", 0);
         load(lib, *pick, better, where.empty() ? "CPU" : where);
-        const std::vector<float> out  = hsvc::convert(*g_model.device, *g_model.shared, *g_model.voice, std::move(pcm), rate, opt);
+        const std::vector<float> out  = pick->rvc ? g_model.rvc->convert(*g_model.device, *g_model.ears, pcm, rate, own) : hsvc::convert(*g_model.device, *g_model.shared, *g_model.voice, std::move(pcm), rate, opt);
         const double             took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         fprintf(stderr, "[voice] %.0f s of audio as %s in %.2f s\n", seconds, pick->id.c_str(), took);
         res.set_header("X-Sample-Rate", "48000");
         if (format == "f32") res.set_content(std::string((const char *) out.data(), out.size() * sizeof(float)), "application/octet-stream");
         else res.set_content(wav_file(out), "audio/wav");
     } catch (const hsvc::Cancelled &) {
+        fprintf(stderr, "[voice] the caller left, stopped\n");
+        reply(res, 499, { { "error", "cancelled" } });
+    } catch (const rvc::Cancelled &) {
         fprintf(stderr, "[voice] the caller left, stopped\n");
         reply(res, 499, { { "error", "cancelled" } });
     } catch (const std::exception & ex) {
@@ -294,7 +345,7 @@ void configure(const std::string & models_dir, const std::string & device) {
 size_t release() {
     std::unique_lock<std::mutex> lock(g_mu, std::try_to_lock);
     if (!lock.owns_lock() || !g_model.device) return 0;
-    const size_t bytes = (g_model.shared ? g_model.shared->bytes() : 0) + (g_model.voice ? g_model.voice->w.bytes() : 0);
+    const size_t bytes = g_model.bytes();
     unload();
     return bytes;
 }
@@ -314,7 +365,7 @@ void add_routes(httplib::Server & svr) {
         }
         reply(res, 200, status());
     });
-    // multipart: audio is raw f32 pcm, request is {"voice" or "file" plus "shared", "device", "rate", "channels", "pitch", "index", "breath", "speaker", "seed", "pitch_model", "format", "keep"}
+    // multipart: audio is raw f32 pcm, request is {"voice" or "file" plus "shared", "device", "rate", "channels", "pitch", "index", "breath", "speaker", "seed", "pitch_model", "format", "keep"}, rvc voices take "protect" and "loudness" too
     svr.Post("/voice/convert", convert);
 }
 
