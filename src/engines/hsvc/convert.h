@@ -103,7 +103,7 @@ inline std::vector<float> sing(Device & dev, const Voice & voice, const Features
         for (float & v : noise) v = normal(rng);
     }
     if (noise.size() < (size_t) T * hop) throw std::runtime_error("not enough noise");
-    const int          size = T <= 2 * chunk ? T : chunk;
+    const int          size = T <= chunk + 200 ? T : chunk;
     std::vector<float> out, tail;
     double             turns = 0;
     for (int at = 0; at < T; at += size) {

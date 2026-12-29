@@ -149,7 +149,7 @@ void load(const Library & lib, const Entry & pick) {
     std::error_code ec;
     const size_t    need = (g_model.shared ? 0 : (size_t) fs::file_size(lib.shared, ec)) + (size_t) fs::file_size(pick.path, ec);
     g_model.voice.reset();
-    if (g_device != "CPU") runo::memory_make_room("voice", need + ((size_t) 1536 << 20), g_device);
+    if (g_device != "CPU") runo::memory_make_room("voice", need + ((size_t) 1024 << 20), g_device);
     if (!g_model.shared) g_model.shared = std::make_unique<hsvc::Shared>(utf8(lib.shared), *g_model.device);
     g_model.voice = std::make_unique<hsvc::Voice>(file, *g_model.device);
     g_model.file  = file;

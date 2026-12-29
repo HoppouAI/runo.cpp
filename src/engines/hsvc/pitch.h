@@ -20,6 +20,10 @@ struct Pitch {
         std::vector<float> r, b;
     } gru[2];
 
+    mutable struct Scratch {
+        std::vector<float> x, body;
+    } room;
+
     explicit Pitch(const Weights & weights) : w(weights) {
         for (int i = 0; i < 3; i++) {
             fft.emplace_back(kSizes[i]);
@@ -164,16 +168,20 @@ struct Pitch {
         const Bands      b           = bands(wav, T);
         const int        inputs      = 11 * 3 + 5 * 2;
         // every channel is the same spectrum shifted so the harmonics of a note land on that note
-        std::vector<float> x((size_t) inputs * kNotes * T, 0.0f);
+        std::vector<float> & x = room.x, & body = room.body;
+        x.resize((size_t) inputs * kNotes * T);
         parallel_for(inputs, [&](int c0, int c1) {
             for (int c = c0; c < c1; c++) {
                 const bool    level = c < 33;
                 const int     shift = level ? octaves[c / 3] : turns[(c - 33) / 2], kind = level ? c % 3 : (c - 33) % 2;
                 const float * src   = level ? b.mag[kind].data() : kind ? b.s.data() : b.c.data();
                 for (int f = 0; f < kNotes; f++) {
-                    const int e = f + shift - 36;
-                    if (e < 0 || e >= kBands) continue;
-                    float * out = x.data() + ((size_t) c * kNotes + f) * T;
+                    const int e   = f + shift - 36;
+                    float *   out = x.data() + ((size_t) c * kNotes + f) * T;
+                    if (e < 0 || e >= kBands) {
+                        std::fill(out, out + T, 0.0f);
+                        continue;
+                    }
                     for (int t = 0; t < T; t++) {
                         const float v = src[(size_t) t * kBands + e];
                         out[t]        = level ? std::log(v / (b.rms[kind][t] + 1e-7f) + 1e-4f) : v;
@@ -181,7 +189,7 @@ struct Pitch {
                 }
             }
         });
-        std::vector<float> body, fed[2];
+        std::vector<float> fed[2];
         {
             Graph          g(dev);
             ggml_context * c    = g.ctx;
@@ -219,7 +227,7 @@ struct Pitch {
             d               = g.swap(ggml_reshape_2d(c, d, T, d->ne[1] * d->ne[2]));
             ggml_tensor * wf = ggml_mul_mat(c, get("gru.fwd.w"), d), * wb = ggml_mul_mat(c, get("gru.bwd.w"), d);
             g.run({ h, wf, wb });
-            body   = Graph::read(h);
+            Graph::read(h, body);
             fed[0] = Graph::read(wf);
             fed[1] = Graph::read(wb);
         }

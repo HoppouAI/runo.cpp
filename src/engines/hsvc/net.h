@@ -191,9 +191,14 @@ struct Graph {
         if (ggml_backend_sched_graph_compute(dev.sched, gr) != GGML_STATUS_SUCCESS) throw std::runtime_error("the voice model failed to run");
     }
 
-    static std::vector<float> read(ggml_tensor * t) {
-        std::vector<float> out(ggml_nelements(t));
+    static void read(ggml_tensor * t, std::vector<float> & out) {
+        out.resize(ggml_nelements(t));
         ggml_backend_tensor_get(t, out.data(), 0, ggml_nbytes(t));
+    }
+
+    static std::vector<float> read(ggml_tensor * t) {
+        std::vector<float> out;
+        read(t, out);
         return out;
     }
 

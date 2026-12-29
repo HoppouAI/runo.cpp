@@ -18,6 +18,12 @@ struct Voice {
     float                    quiet, slope, top_hz;
     Stft                     stft{ 2048, 240, 960 };
 
+    // fresh pages for these cost more time than the maths, so every chunk reuses them, one conversion at a time
+    mutable struct Scratch {
+        std::vector<Cpx>   z[5];
+        std::vector<float> seen, hr, hi, nr, ni, re, im;
+    } room;
+
     Voice(const std::string & path, Device & dev)
         : w(path, "hsvc-voice", &dev), name(w.text("hsvc.name")), speakers(w.texts("hsvc.speakers")), hidden(w.u32("hsvc.hidden")), enc(w.u32("hsvc.enc_layers")),
           dec(w.u32("hsvc.dec_layers")), spec(w.u32("hsvc.spec_layers")), quiet(w.f32("hsvc.silence_thresh")), slope(w.f32("hsvc.silence_slope")), top_hz(w.f32("hsvc.top_hz")) {}
@@ -114,11 +120,11 @@ struct Voice {
             *p++ = (1.0f - voiced) * std::clamp((c.hf[t] - c.energy[t] + 30.0f) / 30.0f, 0.0f, 1.0f) * sil[t];
         }
         // channels are 2 harmonic then 3 noise, planes are [frames][channel][bins]
-        std::vector<float> seen, hr, hi, nr, ni;
+        std::vector<Cpx> * z = room.z;
+        auto &             seen = room.seen, & hr = room.hr, & hi = room.hi, & nr = room.nr, & ni = room.ni, & re = room.re, & im = room.im;
         {
-            const Source     src = make_source(pitch, noise, gate, sil, turns, top_hz);
-            std::vector<Cpx> z[5];
-            for (auto & v : z) v.resize((size_t) S * kBins);
+            const Source src = make_source(pitch, noise, gate, sil, turns, top_hz);
+            for (auto & v : room.z) v.resize((size_t) S * kBins);
             stft.forward(src.harm[0].data(), src.harm[1].data(), samples, z[0].data(), z[1].data());
             stft.forward(src.noise[1].data(), src.noise[2].data(), samples, z[3].data(), z[4].data());
             stft.forward(src.noise[0].data(), nullptr, samples, z[2].data(), nullptr);
@@ -154,7 +160,6 @@ struct Voice {
                     }
             }, 64);
         }
-        std::vector<float> re, im;
         {
             Graph         g(dev);
             ggml_tensor * out = filter(g, shape(g, content, prosody.data(), seen.data(), T, S, speaker), hr, hi, nr, ni, S, breath);
@@ -162,15 +167,17 @@ struct Voice {
             a = ggml_cont(g.ctx, a);
             b = ggml_cont(g.ctx, b);
             g.run({ a, b });
-            re = Graph::read(a);
-            im = Graph::read(b);
+            Graph::read(a, re);
+            Graph::read(b, im);
         }
         const std::vector<float> hush = stretch(sil.data(), T, S), soft = stretch(sil.data(), T, (int) samples);
-        for (int s = 0; s < S; s++)
-            for (int k = 0; k < kBins; k++) {
-                re[(size_t) s * kBins + k] *= hush[s];
-                im[(size_t) s * kBins + k] *= hush[s];
-            }
+        parallel_for(S, [&](int s0, int s1) {
+            for (int s = s0; s < s1; s++)
+                for (int k = 0; k < kBins; k++) {
+                    re[(size_t) s * kBins + k] *= hush[s];
+                    im[(size_t) s * kBins + k] *= hush[s];
+                }
+        }, 64);
         std::vector<float> wav = stft.inverse(re.data(), im.data(), S, samples);
         for (size_t i = 0; i < samples; i++) {
             const float size = std::fabs(wav[i]);
