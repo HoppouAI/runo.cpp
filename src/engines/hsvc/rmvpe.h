@@ -2,6 +2,7 @@
 #pragma once
 
 #include "dsp.h"
+#include "fast-dot.h"
 #include "net.h"
 
 #include <functional>
@@ -132,16 +133,6 @@ struct Rmvpe {
         return Graph::read(out);
     }
 
-    // lanes added side by side, a plain sum would not get vectorized
-    static float dot(const float * a, const float * b) {
-        float lane[16] = {};
-        for (int i = 0; i < kGru; i += 16)
-            for (int k = 0; k < 16; k++) lane[k] += a[i + k] * b[i + k];
-        float sum = 0;
-        for (float v : lane) sum += v;
-        return sum;
-    }
-
     // torch gru, gates ordered reset update new, b already holds both biases
     void recur(int d, int T, const std::vector<float> & fed, std::vector<float> & out) const {
         const float *      r = gru[d].r.data(), * b = gru[d].b.data();
@@ -150,7 +141,7 @@ struct Rmvpe {
         for (int i = 0; i < T; i++) {
             const int     t = d ? T - 1 - i : i;
             const float * x = fed.data() + (size_t) t * 3 * kGru;
-            for (int k = 0; k < 3 * kGru; k++) s[k] = dot(r + (size_t) k * kGru, h.data());
+            dots(r, h.data(), 3 * kGru, kGru, s.data());
             for (int k = 0; k < kGru; k++) {
                 const float reset = sig(x[k] + s[k] + b[k]), keep = sig(x[kGru + k] + s[kGru + k] + b[kGru + k]);
                 // the reset gate also scales the recurrent bias, so that one is kept apart

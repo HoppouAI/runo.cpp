@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+#include <string>
 #include <vector>
 
 #include "../../hsvc/net.h"
@@ -16,9 +17,7 @@ using hsvc::Device;
 class GraphRun {
 public:
     explicit GraphRun(Device & dev) : graph_(dev), prev_(nn::conv_impl()) {
-        // cuda's direct conv kernel is naive, cublas on im2col columns is much faster there
-        const std::string name = ggml_backend_name(dev.gpu);
-        nn::set_conv_impl(name.rfind("CUDA", 0) == 0 ? nn::ConvImpl::im2col : nn::ConvImpl::direct);
+        nn::set_conv_impl(plain_blas(dev) ? nn::ConvImpl::im2col : nn::ConvImpl::direct);
     }
     ~GraphRun() { nn::set_conv_impl(prev_); }
 
@@ -39,6 +38,15 @@ public:
     }
 
 private:
+    // cards before turing have no tensor cores the direct conv kernel can use, cublas is the quick way there
+    static bool plain_blas(Device & dev) {
+        if (std::string(ggml_backend_name(dev.gpu)).rfind("CUDA", 0) != 0) return false;
+        const std::string card = ggml_backend_dev_description(ggml_backend_get_device(dev.gpu));
+        for (const char * old : {"V100", "GV100", "TITAN V", "TITAN X", "GTX 9", "GTX 10", "P100", "P40", "P4"})
+            if (card.find(old) != std::string::npos) return true;
+        return false;
+    }
+
     hsvc::Graph graph_;
     nn::ConvImpl prev_;
     std::deque<std::vector<float>> floats_;
