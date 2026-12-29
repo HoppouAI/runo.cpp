@@ -23,7 +23,7 @@ let
 in
 buildStdenv.mkDerivation {
   pname = if cudaSupport then "runo-cpp-cuda" else "runo-cpp";
-  version = "0.4.0";
+  version = "0.4.1";
 
   # the nix files stay out so editing them does not rebuild the engine
   src = lib.fileset.toSource {
