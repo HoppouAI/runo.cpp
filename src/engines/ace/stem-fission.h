@@ -506,9 +506,8 @@ struct SFGraph {
         const int64_t C = x->ne[0], K = l.w->ne[1];
         ggml_tensor * k = ggml_reshape_4d(ctx, l.w, h ? 1 : K, h ? K : 1, 1, C);
         if (on_cpu) {
-            // ggml-cpu wants channels first weights to go with a channels first input
-            k = ggml_cont(ctx, ggml_transpose(ctx, ggml_cast(ctx, ggml_reshape_2d(ctx, l.w, K, C), GGML_TYPE_F32)));
-            k = ggml_permute(ctx, ggml_reshape_4d(ctx, k, 1, C, h ? 1 : K, h ? K : 1), 2, 3, 0, 1);
+            // the weights are channels first already, ggml-cpu just checks that the strides say so
+            k = ggml_permute(ctx, ggml_reshape_4d(ctx, ggml_cast(ctx, l.w, GGML_TYPE_F32), 1, C, h ? 1 : K, h ? K : 1), 2, 3, 0, 1);
         }
         ggml_tensor * p = h ? ggml_permute(ctx, x, 2, 0, 1, 3) : ggml_permute(ctx, ggml_reshape_4d(ctx, x, C, x->ne[1], 1, x->ne[2]), 2, 0, 1, 3);
         ggml_tensor * y = ggml_conv_2d_dw_direct(ctx, k, p, h ? 1 : stride, h ? stride : 1, h ? 0 : (int) K / 2, h ? (int) K / 2 : 0, 1, 1);
