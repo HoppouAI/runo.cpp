@@ -38,6 +38,12 @@ class PieceRenderer {
     // renders every full piece the codec so far allows, and the rest too when final is set, limit caps the pieces per call
     bool feed(const std::vector<int32_t> & codec, bool final, const CancelFn & cancelled, std::string * err, int limit = 0);
 
+    // gives the kv cache back, the next piece fills it again
+    void forget() {
+        engine_.free_cache(options_.cache);
+        primed_ = false;
+    }
+
     int                        next() const { return next_; }        // first frame of the next piece
     int                        needed() const { return next_ + size_ + look_; }  // codec frames before the next piece can render
     int                        settled() const { return settled_; }  // frames no later piece will touch

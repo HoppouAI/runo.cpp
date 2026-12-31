@@ -365,14 +365,26 @@ bool Pipeline::stream(const SongRequest & request, const PlanResult & plan, cons
         codec     = *given;
     } else if (cb.feed) {
         // one piece per gpu turn, so streams sharing the engine take turns piece by piece
+        // a piece that fails is usually out of memory, so it gives its cache back and tries again once another stream is done
         auto one = [&](bool final) {
-            auto work = [&] {
-                if (broken) return;
-                if (!pieces.feed(codec, final, cb.cancelled, &fail, 1) || !flush(final && pieces.next() >= (int) codec.size(), &fail)) broken = true;
-            };
-            if (overrides.stream_turn) overrides.stream_turn(work);
-            else work();
+            bool fed = false;
+            while (!broken) {
+                bool done = false;
+                auto work = [&] {
+                    if (!fed) fed = pieces.feed(codec, final, cb.cancelled, &fail, 1);
+                    done = fed && flush(final && pieces.next() >= (int) codec.size(), &fail);
+                    if (!done) pieces.forget();
+                };
+                if (overrides.stream_turn) overrides.stream_turn(work);
+                else work();
+                if (done) return;
+                broken = !overrides.stream_yield || (cb.cancelled && cb.cancelled()) || !overrides.stream_yield(cb.cancelled);
+            }
         };
+        struct Leave {
+            PieceRenderer & pieces;
+            ~Leave() { pieces.forget(); }
+        } leave{ pieces };
         for (bool going = true; going && !broken;) {
             std::vector<int32_t> more;
             going = cb.feed(more);
@@ -430,10 +442,8 @@ bool Pipeline::stream(const SongRequest & request, const PlanResult & plan, cons
     }
     latents = pieces.latents();
     latents.erase(latents.begin(), latents.begin() + (std::ptrdiff_t) std::min(latents.size(), (size_t) skip * dim));
-    // a shared engine only gives back this stream's cache, the service frees the rest when the last stream ends
-    if (overrides.stream_turn) {
-        engine_.free_cache(nar.cache);
-    } else {
+    // a shared engine only got this stream's cache back, the service frees the rest when the last stream ends
+    if (!overrides.stream_turn) {
         engine_.release();
         HelperScope side;
         vae_->release();

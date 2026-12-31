@@ -83,6 +83,9 @@ bool GraphRunner::alloc(struct ggml_cgraph * graph) {
         size_t before = buffer_bytes();
         if (!ggml_gallocr_alloc_graph(galloc_, graph)) {
             LOG_ERROR("graph allocation failed (%d nodes)", ggml_graph_n_nodes(graph));
+            // a failed plan would look valid to the next try
+            ggml_gallocr_free(galloc_);
+            galloc_ = nullptr;
             return false;
         }
         if (buffer_bytes() != before) {
@@ -97,6 +100,8 @@ bool GraphRunner::alloc(struct ggml_cgraph * graph) {
     ggml_backend_sched_reset(sched_);
     if (!ggml_backend_sched_alloc_graph(sched_, graph)) {
         LOG_ERROR("graph allocation failed (%d nodes)", ggml_graph_n_nodes(graph));
+        ggml_backend_sched_free(sched_);
+        sched_ = nullptr;
         return false;
     }
     size_t after = buffer_bytes();

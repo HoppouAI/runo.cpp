@@ -128,6 +128,8 @@ struct Residency {
     int                    idle = 0;  // seconds without a job before everything unloads, 0 never
     std::string            device;
     std::string            audio_device;
+    std::string            decoder_device;
+    std::atomic<int>       own_renders{ 0 };  // songs our own dit and decoder render right now
     bool                   split = false;  // lm and dit on different cards, they never take turns
     std::shared_mutex      job;  // held while a job uses the models, songs share it, other engines only take memory when it is free
     int                    parallel = 2;
@@ -262,6 +264,13 @@ void make_room(State & st, bool for_lm, size_t need) {
                 for_lm ? "language model" : "dit and decoder");
 }
 
+// yue2 may still be rendering on the decoder's card, then the decoder waits for it
+void make_room_decoder(State & st, size_t need) {
+    if (!runo::memory_make_room("flash", need, st.mem.decoder_device, 900))
+        fprintf(stderr, "[flash] only %.0f MB free for %.0f MB of decoder on %s\n", (double) runo::memory_free(st.mem.decoder_device) / 1048576.0, (double) need / 1048576.0,
+                st.mem.decoder_device.c_str());
+}
+
 // /tokenize holds the job lock, so our dit can go, and the lm too unless the tokenizer borrows it
 void make_room_audiotok(State & st, size_t need, bool keep_lm) {
     const size_t want = need + ((size_t) 512 << 20);
@@ -279,9 +288,11 @@ void make_room_audiotok(State & st, size_t need, bool keep_lm) {
 size_t release_idle(State & st) {
     std::unique_lock<std::shared_mutex> lock(st.mem.job, std::try_to_lock);
     if (!lock.owns_lock()) return 0;
-    const size_t held = (st.lm.loaded() && st.lm.on_gpu() ? st.lm.weight_bytes() : 0) + (st.audio.loaded() && st.audio.can_unload() ? st.audio.weight_bytes() : 0);
+    const size_t held = (st.lm.loaded() && st.lm.on_gpu() ? st.lm.weight_bytes() : 0) + (st.audio.loaded() && st.audio.can_unload() ? st.audio.weight_bytes() : 0) +
+                        (st.audio.decoder_apart() ? st.audio.decoder_bytes() : 0);
     st.lm.unload();
     st.audio.unload();
+    st.audio.unload_decoder();
     return held;
 }
 
@@ -555,6 +566,9 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora, Outside out
             }
         } counted{ st.mem.beside, both };
         if (both) st.mem.beside++;
+        const bool own = req.render && !req.plan_only && req.music && !via_yue2;
+        Beside     ours{ st.mem.own_renders, own };
+        if (own) st.mem.own_renders++;
         if (!both) fprintf(stderr, "[flash] %s mode, songs write together and the dit renders them once the language model is done\n", st.mem.mode.c_str());
         // the lm goes first, a dit left from an older setup would push it into system memory
         if (!both && st.lm.loaded() && st.lm.on_gpu() && st.audio.loaded() && st.audio.can_unload()) st.audio.unload();
@@ -564,6 +578,8 @@ void run_song(State & st, Job & job, SongRequest req, LoraPick lora, Outside out
             cb.outside = [&](const std::string & score, const std::function<bool(std::vector<int> &)> & pull, const std::function<void(const float *, size_t)> & audio) {
                 // the lm is done by now when it could not share the card
                 if (!req.overlap && st.mem.mode != "keep" && st.lm.on_gpu()) st.lm.unload();
+                // a decoder on its own card grows to 4 GB and yue2 usually shares that card
+                if (st.mem.mode != "keep" && st.mem.own_renders == 0) st.audio.unload_decoder();
                 runo::CodecRender r;
                 r.tags      = outside.tags.empty() ? req.caption : outside.tags;
                 r.lyrics    = outside.lyrics.empty() ? req.lyrics : outside.lyrics;
@@ -1171,7 +1187,9 @@ int start(int argc, char ** argv, runo::Routes & svr) {
     }
     st.lm.before_load    = [&st](size_t need) { make_room(st, true, need); };
     st.audio.before_load = [&st](size_t need) { make_room(st, false, need); };
-    // a second gpu for the decoder cannot be split again later, so that setup loads up front and stays
+    st.mem.decoder_device   = arg(argc, argv, "--decoder-device");
+    st.audio.before_decoder = [&st](size_t need) { make_room_decoder(st, need); };
+    // the backend can only be split once, so that setup loads up front and the dit stays, the decoder comes and goes
     const bool prewarm = flag(argc, argv, "--prewarm") || !arg(argc, argv, "--decoder-device").empty();
     if (prewarm) {
         std::unique_lock<std::shared_mutex> lock(st.mem.job);

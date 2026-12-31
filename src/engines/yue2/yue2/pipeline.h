@@ -94,6 +94,7 @@ struct StageOverrides {
     const std::vector<float> *   ref_latents = nullptr;
     bool                         ref_every   = false;
     std::function<void(const std::function<void()> &)> stream_turn;  // runs one piece while holding the gpu turn, set when fed streams share the engine
+    std::function<bool(const CancelFn &)> stream_yield;  // after a piece failed, waits for another stream to end, false when trying again is pointless
 };
 
 class Pipeline {

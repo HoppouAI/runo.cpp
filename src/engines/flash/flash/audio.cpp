@@ -54,8 +54,27 @@ struct Audio::Impl {
     std::mutex   mutex;
     std::string  dit_path, decoder_path, device, decoder_device;
     bool         split = false;  // the decoder got its own gpu
+    bool         decoder_in = false;
     bool         ensure_locked(Audio & self, std::string * err);
+    void         ensure_decoder_locked(Audio & self);
+    void         drop_decoder_locked();
 };
+
+// once split the shared backend is the decoder's card, so it always comes back to the same one
+void Audio::Impl::ensure_decoder_locked(Audio & self) {
+    if (decoder_in) return;
+    if (split && self.before_decoder) self.before_decoder(self.decoder_bytes());
+    audio_decoder_load(&decoder, decoder_path.c_str());
+    decoder_in = true;
+}
+
+void Audio::Impl::drop_decoder_locked() {
+    if (!decoder_in) return;
+    audio_decoder_free(&decoder);
+    decoder.~AudioDecoder();
+    new (&decoder) AudioDecoder{};
+    decoder_in = false;
+}
 
 bool Audio::Impl::ensure_locked(Audio & self, std::string * err) {
     if (loaded) return true;
@@ -80,7 +99,7 @@ bool Audio::Impl::ensure_locked(Audio & self, std::string * err) {
         g_backend_refs  = 0;
         split           = true;
     }
-    audio_decoder_load(&decoder, decoder_path.c_str());
+    ensure_decoder_locked(self);
     loaded = true;
     fprintf(stderr, "[flash] dit and decoder loaded in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
     return true;
@@ -95,7 +114,7 @@ Audio::~Audio() {
     hissy_free(&d->hissy);
     audio_projector_free(&d->projector);
     if (d->loaded) {
-        audio_decoder_free(&d->decoder);
+        d->drop_decoder_locked();
         dit_free(&d->dit);
     }
 }
@@ -137,14 +156,29 @@ void Audio::unload() {
     if (!d->loaded || d->split) return;
     // the encodings outlive the dit, ones made with a lora must not
     if (!d->dit.lora.path.empty()) d->prompts.entries.clear(), d->lyrics.entries.clear();
-    audio_decoder_free(&d->decoder);
+    d->drop_decoder_locked();
     dit_free(&d->dit);
     d->dit.~Dit();
     new (&d->dit) Dit();
-    d->decoder.~AudioDecoder();
-    new (&d->decoder) AudioDecoder{};
     d->loaded = false;
     fprintf(stderr, "[flash] dit and decoder unloaded\n");
+}
+
+bool Audio::decoder_apart() const {
+    return d->split && d->decoder_in;
+}
+
+bool Audio::unload_decoder() {
+    std::lock_guard<std::mutex> lock(d->mutex);
+    if (!d->split || !d->decoder_in) return false;
+    d->drop_decoder_locked();
+    fprintf(stderr, "[flash] decoder unloaded from %s\n", d->decoder_device.c_str());
+    return true;
+}
+
+size_t Audio::decoder_bytes() const {
+    std::error_code ec;
+    return (size_t) std::filesystem::file_size(d->decoder_path, ec) + ((size_t) 3600 << 20);
 }
 
 size_t Audio::weight_bytes() const {
@@ -213,7 +247,7 @@ std::vector<float> Audio::encode(std::vector<float> pcm) {
     if (d->ms2.loaded && !d->decoder_path.empty()) {
         // ms2 renders its bass through the decoder, a private copy loads when the dit and decoder are out
         AudioDecoder   spare   = {};
-        const bool     borrow  = d->loaded;
+        const bool     borrow  = d->decoder_in;
         AudioDecoder * decoder = &d->decoder;
         if (!borrow) {
             audio_decoder_load(&spare, d->decoder_path.c_str());
@@ -255,6 +289,7 @@ std::string Audio::device() const {
 }
 
 std::string Audio::decoder_device() const {
+    if (d->split) return d->decoder_device + (d->decoder_in ? "" : " (not loaded)");
     return d->loaded ? ggml_backend_name(d->decoder.backends.backend) : d->decoder_device.empty() ? device() : d->decoder_device + " (not loaded)";
 }
 
@@ -295,6 +330,7 @@ std::vector<float> Audio::decode(const std::vector<float> & latent, int frames, 
     std::lock_guard<std::mutex> lock(d->mutex);
     std::string                 err;
     if (!d->ensure_locked(*this, &err)) throw std::runtime_error(err);
+    d->ensure_decoder_locked(*this);
     const double       conv = d->decoder.seconds_graph, istft = d->decoder.seconds_istft;
     std::vector<float> pcm  = audio_decoder_decode(&d->decoder, latent.data(), frames, start_sample, first_piece);
     fprintf(stderr, "[flash] decoded %.1f s of audio: convs %.1f s, istft %.1f s\n", (double) pcm.size() / 2 / SAMPLE_RATE,

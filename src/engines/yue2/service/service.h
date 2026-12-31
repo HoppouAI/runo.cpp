@@ -102,6 +102,9 @@ class Service {
     std::mutex             streams_mu_;
     std::vector<bool>      stream_slots_;
     int                    streams_ = 0;
+    int                    streams_parked_ = 0;  // waiting for another stream to give its memory back
+    uint64_t               streams_left_   = 0;
+    std::condition_variable stream_cv_;
     std::mutex             turn_mu_;
     std::condition_variable turn_cv_;
     uint64_t               turn_next_    = 0;

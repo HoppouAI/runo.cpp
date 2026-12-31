@@ -378,6 +378,8 @@ bool Service::stream_codes(const Request & request, const std::string & lm_name,
             HelperScope side;
             if (vae_) vae_->release();
         }
+        streams_left_++;
+        stream_cv_.notify_all();
         uses_++;
     } };
     Request        r  = request;
@@ -398,6 +400,22 @@ bool Service::stream_codes(const Request & request, const std::string & lm_name,
             turn_cv_.notify_all();
         } };
         work();
+    };
+    // the last stream still going never parks, it gets one more try with the memory the parked ones gave back
+    ov.stream_yield = [this, slot, last_try = false](const CancelFn & cancelled) mutable {
+        std::unique_lock<std::mutex> lock(streams_mu_);
+        if (streams_ - streams_parked_ <= 1) {
+            const bool again = !last_try && streams_ > 1;
+            last_try         = true;
+            return again;
+        }
+        LOG_INFO("stream %d does not fit beside the other song, it goes on when that one is done", slot);
+        const uint64_t left = streams_left_;
+        bool           stop = false;
+        streams_parked_++;
+        while (streams_left_ == left && !(stop = cancelled && cancelled())) stream_cv_.wait_for(lock, std::chrono::milliseconds(250));
+        streams_parked_--;
+        return !stop;
     };
     PlanResult plan;
     if (!pipeline_->plan(r.song, ov, cb, plan, err)) return false;

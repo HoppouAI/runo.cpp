@@ -48,7 +48,11 @@ class Audio {
     void        unload();  // a second gpu for the decoder keeps both loaded, the shared backend cannot be split again
     bool        can_unload() const;
     size_t      weight_bytes() const;
+    bool        unload_decoder();       // only a decoder on its own gpu, the next decode loads it again
+    bool        decoder_apart() const;  // true while it sits on its own gpu
+    size_t      decoder_bytes() const;
     std::function<void(size_t bytes)> before_load;
+    std::function<void(size_t bytes)> before_decoder;
     bool        load_translator(const std::string & path);
     bool        has_translator() const;
     // yue2 vae latent [frames, 64] in, flash latent [frames, 128] out
