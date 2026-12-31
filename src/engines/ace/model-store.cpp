@@ -56,7 +56,7 @@ struct ModelKeyHash {
 
 struct ModelKeyEq {
     bool operator()(const ModelKey & a, const ModelKey & b) const noexcept {
-        if (a.kind != b.kind || a.path != b.path) {
+        if (a.kind != b.kind || a.path != b.path || a.device != b.device) {
             return false;
         }
         if (a.kind == MODEL_LM) {
@@ -225,6 +225,9 @@ static void make_room(ModelStore * s, const ModelKey & k, bool resident) {
         size_t weights = 0;
         auto   victim  = s->gpu.end();
         for (auto it = s->gpu.begin(); it != s->gpu.end(); ++it) {
+            if (!it->first.device.empty()) {
+                continue;
+            }
             weights += it->second.bytes;
             if (it->second.refcount == 0 && (victim == s->gpu.end() || it->second.last_used < victim->second.last_used)) {
                 victim = it;
@@ -266,7 +269,7 @@ void store_free_vram(ModelStore * s, size_t bytes) {
         }
         auto victim = s->gpu.end();
         for (auto it = s->gpu.begin(); it != s->gpu.end(); ++it) {
-            if (it->second.refcount == 0 && (victim == s->gpu.end() || it->second.last_used < victim->second.last_used)) {
+            if (it->first.device.empty() && it->second.refcount == 0 && (victim == s->gpu.end() || it->second.last_used < victim->second.last_used)) {
                 victim = it;
             }
         }
@@ -687,21 +690,32 @@ DetokGGML * store_require_fsq_detok(ModelStore * s, const ModelKey & k) {
     return m;
 }
 
+// a borrowed card was already checked for room, nothing gets pushed out for a split there
+static void sep_room(ModelStore * s, const ModelKey & k, bool resident) {
+    if (!k.device.empty()) {
+        return;
+    }
+    if (s->policy == EVICT_BUDGET) {
+        make_room(s, k, resident);
+    } else if (s->policy == EVICT_STRICT && !resident) {
+        evict_all_except(s, k);
+    }
+    room_from_others(s, k, resident);
+}
+
+struct OnDevice {
+    explicit OnDevice(const std::string & device) { t_backend_device = device; }
+    ~OnDevice() { t_backend_device.clear(); }
+};
+
 BSRModel * store_require_sep(ModelStore * s, const ModelKey & k) {
     std::lock_guard<std::mutex> lock(s->mtx);
     if (auto * hit = cache_hit<BSRModel>(s, k)) {
-        if (s->policy == EVICT_BUDGET) {
-            make_room(s, k, true);
-        }
-        room_from_others(s, k, true);
+        sep_room(s, k, true);
         return hit;
     }
-    if (s->policy == EVICT_STRICT) {
-        evict_all_except(s, k);
-    } else if (s->policy == EVICT_BUDGET) {
-        make_room(s, k, false);
-    }
-    room_from_others(s, k);
+    sep_room(s, k, false);
+    OnDevice   on(k.device);
     Timer      t;
     BSRModel * m = new BSRModel();
     if (!bsr_load(m, k.path.c_str())) {
@@ -717,18 +731,11 @@ BSRModel * store_require_sep(ModelStore * s, const ModelKey & k) {
 SFModel * store_require_fission(ModelStore * s, const ModelKey & k) {
     std::lock_guard<std::mutex> lock(s->mtx);
     if (auto * hit = cache_hit<SFModel>(s, k)) {
-        if (s->policy == EVICT_BUDGET) {
-            make_room(s, k, true);
-        }
-        room_from_others(s, k, true);
+        sep_room(s, k, true);
         return hit;
     }
-    if (s->policy == EVICT_STRICT) {
-        evict_all_except(s, k);
-    } else if (s->policy == EVICT_BUDGET) {
-        make_room(s, k, false);
-    }
-    room_from_others(s, k);
+    sep_room(s, k, false);
+    OnDevice  on(k.device);
     Timer     t;
     SFModel * m = new SFModel();
     if (!sf_load(m, k.path.c_str())) {
@@ -744,18 +751,11 @@ SFModel * store_require_fission(ModelStore * s, const ModelKey & k) {
 VRModel * store_require_vr(ModelStore * s, const ModelKey & k) {
     std::lock_guard<std::mutex> lock(s->mtx);
     if (auto * hit = cache_hit<VRModel>(s, k)) {
-        if (s->policy == EVICT_BUDGET) {
-            make_room(s, k, true);
-        }
-        room_from_others(s, k, true);
+        sep_room(s, k, true);
         return hit;
     }
-    if (s->policy == EVICT_STRICT) {
-        evict_all_except(s, k);
-    } else if (s->policy == EVICT_BUDGET) {
-        make_room(s, k, false);
-    }
-    room_from_others(s, k);
+    sep_room(s, k, false);
+    OnDevice  on(k.device);
     Timer     t;
     VRModel * m = new VRModel();
     if (!vr_load(m, k.path.c_str())) {

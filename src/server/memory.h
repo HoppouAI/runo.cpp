@@ -25,6 +25,8 @@ struct MemoryBroker {
     std::map<std::string, Releaser> engines;
     std::map<std::string, Busy>     busy;
     std::set<std::string>           waiting;
+    // which cards an engine works on, one that never said counts as on all of them
+    std::map<std::string, std::set<std::string>> cards;
 };
 
 inline MemoryBroker & memory_broker() {
@@ -44,6 +46,28 @@ inline void memory_unregister(const std::string & engine) {
     std::lock_guard<std::mutex> lock(b.mu);
     b.engines.erase(engine);
     b.busy.erase(engine);
+}
+
+inline void memory_cards(const std::string & engine, std::set<std::string> devices) {
+    auto &                      b = memory_broker();
+    std::lock_guard<std::mutex> lock(b.mu);
+    b.cards[engine] = std::move(devices);
+}
+
+// true while any other engine runs a job on that card
+inline bool memory_card_busy(const std::string & engine, const std::string & device) {
+    auto &            b = memory_broker();
+    std::vector<Busy> checks;
+    {
+        std::lock_guard<std::mutex> lock(b.mu);
+        for (auto & [name, fn] : b.busy) {
+            const auto on = b.cards.find(name);
+            if (name != engine && (on == b.cards.end() || on->second.count(device))) checks.push_back(fn);
+        }
+    }
+    for (auto & fn : checks)
+        if (fn()) return true;
+    return false;
 }
 
 // free bytes on the named device, or the first gpu when the name is empty, SIZE_MAX without a gpu

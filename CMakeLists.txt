@@ -99,7 +99,7 @@ add_library(runo-ace STATIC
     ${ACE_DIR}/wrap/pipeline-understand.cpp
     ${ACE_DIR}/wrap/routes.cpp)
 target_include_directories(runo-ace PRIVATE ${ACE_DIR} ${ACE_DIR}/solvers ${ACE_DIR}/compat)
-target_link_libraries(runo-ace PUBLIC runo-yyjson)
+target_link_libraries(runo-ace PUBLIC runo-yyjson ${CMAKE_DL_LIBS})
 runo_engine(runo-ace)
 
 # yue2.cpp with the sheetsage2 transcriber and the audio tokenizers

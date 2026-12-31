@@ -21,6 +21,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -286,6 +287,12 @@ void configure(Engine & e) {
         e.args.push_back("--threads");
         e.args.push_back(std::to_string(g_threads));
     }
+    std::set<std::string> cards = { dev };
+    for (const char * f : { "--helper-device", "--decoder-device" }) {
+        const std::string also = get_arg(e.args, f);
+        if (!also.empty()) cards.insert(also);
+    }
+    runo::memory_cards(e.name, cards);
     // acestep picks its device from this variable when it first loads a model
     if (e.name == std::string("ace")) set_env("GGML_BACKEND", dev);
     // flash keeps its lm off the gpu when it runs on the cpu

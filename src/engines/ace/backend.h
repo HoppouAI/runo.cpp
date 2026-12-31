@@ -11,7 +11,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <thread>
+#include <vector>
 
 struct BackendPair {
     ggml_backend_t backend;
@@ -19,9 +21,16 @@ struct BackendPair {
     bool           has_gpu;
 };
 
-// Cached backend state (shared across all modules in the same binary)
-static BackendPair g_backend_cache = {};
-static int         g_backend_refs  = 0;
+// one cached backend per card, every module on a card shares it
+struct BackendSlot {
+    std::string device;
+    BackendPair pair;
+    int         refs;
+};
+
+static std::vector<BackendSlot> g_backend_slots;
+// a stem split borrowing another card names it here while its model loads, empty means the usual one
+static thread_local std::string t_backend_device;
 
 // Physical core count heuristic (logical / 2 for HT/SMT).
 // Used for GGML CPU thread count: GEMM shares SIMD units across hyperthreads,
@@ -95,11 +104,14 @@ static BackendPair backend_init(const char * label) {
         log_installed = true;
     }
 
-    if (g_backend_refs > 0) {
-        g_backend_refs++;
-        fprintf(stderr, "[Load] %s backend: %s (shared)\n", label, ggml_backend_name(g_backend_cache.backend));
+    for (auto & slot : g_backend_slots) {
+        if (slot.device != t_backend_device) {
+            continue;
+        }
+        slot.refs++;
+        fprintf(stderr, "[Load] %s backend: %s (shared)\n", label, ggml_backend_name(slot.pair.backend));
         ace_progress("load", 0, 0, label);
-        return g_backend_cache;
+        return slot.pair;
     }
 
     ggml_backend_load_all();
@@ -107,11 +119,11 @@ static BackendPair backend_init(const char * label) {
 
     // GGML_BACKEND env var: force a specific device instead of auto-best.
     // Device names: CUDA0, Vulkan0, CPU, BLAS (see ggml_backend_dev_name).
-    const char * force_backend = std::getenv("GGML_BACKEND");
+    const char * force_backend = t_backend_device.empty() ? std::getenv("GGML_BACKEND") : t_backend_device.c_str();
     if (force_backend) {
         bp.backend = ggml_backend_init_by_name(force_backend, nullptr);
         if (!bp.backend) {
-            fprintf(stderr, "[Load] FATAL: GGML_BACKEND=%s not found. Available:", force_backend);
+            fprintf(stderr, "[Load] FATAL: device %s not found. Available:", force_backend);
             for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
                 fprintf(stderr, " %s", ggml_backend_dev_name(ggml_backend_dev_get(i)));
             }
@@ -142,25 +154,27 @@ static BackendPair backend_init(const char * label) {
     fprintf(stderr, "[Load] %s backend: %s (CPU threads: %d)\n", label, ggml_backend_name(bp.backend), n_threads);
     ace_progress("load", 0, 0, label);
 
-    g_backend_cache = bp;
-    g_backend_refs  = 1;
+    g_backend_slots.push_back({ t_backend_device, bp, 1 });
     return bp;
 }
 
 // Release a backend reference. Frees GPU + CPU backends when refcount hits 0.
 static void backend_release(ggml_backend_t backend, ggml_backend_t cpu_backend) {
-    if (g_backend_refs <= 0) {
-        return;
-    }
-    g_backend_refs--;
-    if (g_backend_refs == 0) {
+    for (size_t i = 0; i < g_backend_slots.size(); i++) {
+        if (g_backend_slots[i].pair.backend != backend) {
+            continue;
+        }
+        if (--g_backend_slots[i].refs > 0) {
+            return;
+        }
+        g_backend_slots.erase(g_backend_slots.begin() + (long) i);
         if (backend && backend != cpu_backend) {
             ggml_backend_free(backend);
         }
         if (cpu_backend) {
             ggml_backend_free(cpu_backend);
         }
-        g_backend_cache = {};
+        return;
     }
 }
 

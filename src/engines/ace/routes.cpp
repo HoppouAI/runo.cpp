@@ -43,6 +43,7 @@
 #include "vae.h"
 #include "version.h"
 #include "yyjson.h"
+#include "../../server/card-load.h"
 #include "../../server/jobs.h"
 #include "../../server/memory.h"
 
@@ -1874,7 +1875,23 @@ static std::vector<float> sep_to_48k(const float * x, int n, int sr, int L) {
     return out;
 }
 
+// the card a step runs on, the spare one only while nothing else works there and the model fits without pushing anything out
+static std::string sep_card(const std::string & spare, const std::string & path, bool ours) {
+    const char *       own = getenv("GGML_BACKEND");
+    ggml_backend_dev_t dev = runo::card_named(spare);
+    if (!dev || !own || spare == own || runo::memory_card_busy("ace", spare)) {
+        return "";
+    }
+    std::error_code ec;
+    const size_t    weights = (size_t) std::filesystem::file_size(path, ec), room = weights + ((size_t) 2560 << 20);
+    if (ec || runo::memory_free(spare) < room) {
+        return "";
+    }
+    return ours || runo::card_calm(dev) ? spare : "";
+}
+
 static void separate_worker(std::shared_ptr<Job>   job,
+                            const std::string &    spare,
                             std::vector<float>     mix,
                             int                    L,
                             std::vector<SepStep>   steps,
@@ -1913,6 +1930,7 @@ static void separate_worker(std::shared_ptr<Job>   job,
         cv_progress.notify_all();
     };
 
+    bool borrowed = false;
     for (size_t i = 0; i < steps.size(); i++) {
         const SepStep & st = steps[i];
         if (job->cancel.load()) {
@@ -1929,10 +1947,27 @@ static void separate_worker(std::shared_ptr<Job>   job,
         key.max_seq       = 0;
         key.n_kv_sets     = 0;
         key.adapter_scale = 1.0f;
-        BSRModel * bs     = fission || vr ? nullptr : store_require_sep(g_store, key);
-        SFModel *  sf     = fission ? store_require_fission(g_store, key) : nullptr;
-        VRModel *  net    = vr ? store_require_vr(g_store, key) : nullptr;
-        if (!bs && !sf && !net) {
+        key.device        = sep_card(spare, e->path, borrowed);
+        BSRModel * bs     = nullptr;
+        SFModel *  sf     = nullptr;
+        VRModel *  net    = nullptr;
+        auto       load   = [&]() {
+            bs  = fission || vr ? nullptr : store_require_sep(g_store, key);
+            sf  = fission ? store_require_fission(g_store, key) : nullptr;
+            net = vr ? store_require_vr(g_store, key) : nullptr;
+            return bs || sf || net;
+        };
+        bool loaded = load();
+        if (!loaded && !key.device.empty()) {
+            fprintf(stderr, "[Server] separate: %s did not take the model, back to the usual card\n", key.device.c_str());
+            key.device.clear();
+            loaded = load();
+        }
+        borrowed = !key.device.empty();
+        if (borrowed) {
+            fprintf(stderr, "[Server] separate: step %zu runs on %s, it is idle\n", i + 1, key.device.c_str());
+        }
+        if (!loaded) {
             return fail("could not load the separation model");
         }
         ModelHandle guard(g_store, fission ? (void *) sf : vr ? (void *) net : (void *) bs);
@@ -2202,6 +2237,8 @@ static void handle_separate(const httplib::Request & req, httplib::Response & re
     int   overlap  = (int) yyjson_get_int(yyjson_obj_get(root, "overlap"));
     float min_peak = (float) yyjson_get_num(yyjson_obj_get(root, "min_peak"));
     bool  stream   = yyjson_get_bool(yyjson_obj_get(root, "stream"));
+    // a second card the split may borrow while it has nothing to do
+    const std::string spare = str(root, "spare", "");
     yyjson_doc_free(doc);
     if (err.empty() && (steps.empty() || outputs.empty() || steps.size() > 8 || outputs.size() > 64)) {
         err = "need 1 to 8 steps and 1 to 64 outputs";
@@ -2232,8 +2269,8 @@ static void handle_separate(const httplib::Request & req, httplib::Response & re
     fprintf(stderr, "[Server] Job %s created (separate, %.2fs audio, %zu steps)\n", job->id.c_str(),
             (float) L / 48000.0f, steps.size());
     work_push(job, [job, mix = std::move(mix), L, steps = std::move(steps), outputs = std::move(outputs), overlap,
-                    min_peak, stream]() mutable {
-        separate_worker(job, std::move(mix), L, std::move(steps), std::move(outputs), overlap, min_peak, stream);
+                    min_peak, stream, spare]() mutable {
+        separate_worker(job, spare, std::move(mix), L,std::move(steps), std::move(outputs), overlap, min_peak, stream);
     });
     res.set_content("{\"id\":\"" + job->id + "\"}", "application/json");
 }
