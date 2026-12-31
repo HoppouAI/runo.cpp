@@ -66,6 +66,7 @@
 #include "ggml-cuda/gru.cuh"
 #include "ggml-cuda/lane-conv.cuh"
 #include "ggml-cuda/axial.cuh"
+#include "ggml-cuda/snake-block.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
@@ -2840,6 +2841,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_AXIAL_BLOCK:
             ggml_cuda_op_axial_block(ctx, dst);
             break;
+        case GGML_OP_SNAKE_BLOCK:
+            ggml_cuda_op_snake_block(ctx, dst);
+            break;
         case GGML_OP_GATED_DELTA_NET:
             ggml_cuda_op_gated_delta_net(ctx, dst);
             break;
@@ -4570,6 +4574,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[2]->ne[1] <= 16 && op->src[0]->ne[0] % 4 == 0 && ggml_nelements(op) < (int64_t) INT_MAX*2;
         case GGML_OP_AXIAL_BLOCK:
             return ggml_cuda_axial_block_supported(dev_ctx->device, op);
+        case GGML_OP_SNAKE_BLOCK:
+            return ggml_cuda_snake_block_supported(dev_ctx->device, op);
         case GGML_OP_GRU:
             return op->src[1]->type == GGML_TYPE_F16 && fast_fp16_hardware_available(ggml_cuda_info().devices[dev_ctx->device].cc);
         case GGML_OP_GATED_DELTA_NET:

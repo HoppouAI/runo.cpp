@@ -77,26 +77,43 @@ static void istft_run(const ISTFT & s, const float * spectrum, int frames, int s
     const float *       imag = spectrum + (size_t) bins * frames;
     std::vector<double> sum((size_t) n + (size_t) s.hop * (frames - 1), 0.0);
     std::vector<double> envelope(sum.size(), 0.0);
-    std::vector<double> windowed((size_t) frames * n);
 
-    // frames are independent, the overlap add below stays in order so the sums match the one thread version
-    const int workers = std::max(1, std::min(8, (int) std::thread::hardware_concurrency()));
-    auto      work    = [&](int first) {
+    // every worker sums its own stretch of frames, the stretches only meet at their ends
+    const int workers = std::max(1, std::min({ 8, (int) std::thread::hardware_concurrency(), (frames + 15) / 16 }));
+    const int each    = ((frames + workers - 1) / workers + 1) & ~1;
+    std::vector<std::vector<double>> parts(workers);
+    auto work = [&](int worker) {
+        const int from = std::min(frames, worker * each), upto = std::min(frames, from + each);
+        if (from == upto) {
+            return;
+        }
+        std::vector<double> & part = parts[worker];
+        part.assign((size_t) n + (size_t) s.hop * (upto - from - 1), 0.0);
         std::vector<std::complex<double>> frame(n);
-        for (int t = first; t < frames; t += workers) {
-            const float * re = real + (size_t) t * bins;
-            const float * im = imag + (size_t) t * bins;
+        const std::vector<float>          none(bins, 0.0f);
+        // two frames per fft, one comes out as the real part and the other as the imaginary part
+        for (int t = from; t < upto; t += 2) {
+            const bool    both = t + 1 < upto;
+            const float * re   = real + (size_t) t * bins;
+            const float * im   = imag + (size_t) t * bins;
+            const float * re2  = both ? re + bins : none.data();
+            const float * im2  = both ? im + bins : none.data();
             // Hermitian extension of the one-sided spectrum; the Nyquist bin is zero.
-            frame[0]         = std::complex<double>(re[0], 0.0);
-            frame[bins]      = 0.0;
+            frame[0]           = std::complex<double>(re[0], re2[0]);
+            frame[bins]        = 0.0;
             for (int k = 1; k < bins; k++) {
-                frame[k]     = std::complex<double>(re[k], im[k]);
-                frame[n - k] = std::conj(frame[k]);
+                const double a = re[k], b = im[k], c = re2[k], d = im2[k];
+                frame[k]     = std::complex<double>(a - d, b + c);
+                frame[n - k] = std::complex<double>(a + d, c - b);
             }
             istft_inverse_fft(s, frame);
-            double * dst = windowed.data() + (size_t) t * n;
+            double * dst = part.data() + (size_t) (t - from) * s.hop;
             for (int i = 0; i < n; i++) {
-                dst[i] = frame[i].real() / n * s.window[i];
+                dst[i] += frame[i].real() / n * s.window[i];
+            }
+            dst += s.hop;
+            for (int i = 0; both && i < n; i++) {
+                dst[i] += frame[i].imag() / n * s.window[i];
             }
         }
     };
@@ -108,13 +125,20 @@ static void istft_run(const ISTFT & s, const float * spectrum, int frames, int s
     for (std::thread & t : pool) {
         t.join();
     }
+    for (int w = 0; w < workers; w++) {
+        double * target = sum.data() + (size_t) std::min(frames, w * each) * s.hop;
+        for (size_t i = 0; i < parts[w].size(); i++) {
+            target[i] += parts[w][i];
+        }
+    }
+    std::vector<double> squared(n);
+    for (int i = 0; i < n; i++) {
+        squared[i] = s.window[i] * s.window[i];
+    }
     for (int t = 0; t < frames; t++) {
-        const double * src      = windowed.data() + (size_t) t * n;
-        double *       target   = sum.data() + (size_t) t * s.hop;
-        double *       weighted = envelope.data() + (size_t) t * s.hop;
+        double * weighted = envelope.data() + (size_t) t * s.hop;
         for (int i = 0; i < n; i++) {
-            target[i] += src[i];
-            weighted[i] += s.window[i] * s.window[i];
+            weighted[i] += squared[i];
         }
     }
     const double * centred = sum.data() + n / 2;

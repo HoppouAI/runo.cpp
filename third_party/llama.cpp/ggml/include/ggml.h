@@ -411,6 +411,7 @@ extern "C" {
         GGML_OP_GRU,
         GGML_OP_LANE_CONV,
         GGML_OP_AXIAL_BLOCK,
+        GGML_OP_SNAKE_BLOCK,
         GGML_OP_RWKV_WKV7,
         GGML_OP_SOLVE_TRI,
         GGML_OP_GATED_DELTA_NET,
@@ -2437,6 +2438,21 @@ extern "C" {
             int                   step,
             int                   seq,
             int                   parts);
+
+    // one upsampling block of an audio decoder on f16 x [freq, time, channels, batch]: snake, 3x3 conv, snake, a conv with 2 taps on strided axes and its phases woven together, plus a 1x1 shortcut
+    GGML_API struct ggml_tensor * ggml_snake_block(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * alpha,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * conv,
+            struct ggml_tensor  * conv_b,
+            struct ggml_tensor  * up,
+            struct ggml_tensor  * skip,
+            struct ggml_tensor  * bias,
+            int                   stride_freq,
+            int                   stride_time,
+            enum ggml_type        type);
 
     GGML_API struct ggml_tensor * ggml_gated_linear_attn(
             struct ggml_context * ctx,

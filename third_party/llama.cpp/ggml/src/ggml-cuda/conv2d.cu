@@ -341,6 +341,79 @@ static void conv2d_cuda_f32(const float * X_D, const float * K_D, float * Y_D, c
     conv2d_cuda<float>(X_D, K_D, Y_D, P, st);
 }
 
+static constexpr int CONV2D_FOLD_STEP = 131072;
+
+struct conv2d_fold {
+    int iw, ow, oh, kw, kh, px, py;
+    int row, rows;   // output rows of this strip
+    int from, upto;  // input rows it reads
+};
+
+template <typename T>
+static __global__ void conv2d_turn_taps(const T * weight, half * out, const int ic, const int taps, const int total) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) {
+        return;
+    }
+    const int c = i % ic, k = i / ic, t = k % taps, o = k / taps;
+    out[i] = ggml_cuda_cast<half>(weight[(o * ic + c) * taps + t]);
+}
+
+static __global__ void conv2d_fold_taps(const float * planes, float * output, const conv2d_fold f, const int total) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) {
+        return;
+    }
+    const int per = f.ow * f.rows, o = i / per, at = i - o * per, y = at / f.ow, x = at - y * f.ow, held = f.iw * (f.upto - f.from);
+    float     sum = 0.0f;
+    for (int ky = 0; ky < f.kh; ++ky) {
+        const int iy = f.row + y + ky - f.py;
+        if (iy < f.from || iy >= f.upto) {
+            continue;
+        }
+        for (int kx = 0; kx < f.kw; ++kx) {
+            const int ix = x + kx - f.px;
+            if (ix >= 0 && ix < f.iw) {
+                sum += planes[int64_t((o * f.kh + ky) * f.kw + kx) * held + (iy - f.from) * f.iw + ix];
+            }
+        }
+    }
+    output[(int64_t(o) * f.oh + f.row + y) * f.ow + x] = sum;
+}
+
+// for few output channels, one matmul gives what every tap adds and the taps get shifted and summed after
+static void conv2d_few_outputs(ggml_backend_cuda_context & ctx, const ggml_tensor * kernel, const ggml_tensor * input, ggml_tensor * dst, int px, int py) {
+    cudaStream_t stream = ctx.stream();
+    const int    iw = int(input->ne[0]), ih = int(input->ne[1]), ic = int(input->ne[2]), oc = int(kernel->ne[3]);
+    const int    kw = int(kernel->ne[0]), kh = int(kernel->ne[1]), ow = int(dst->ne[0]), oh = int(dst->ne[1]);
+    const int    outs = kw * kh * oc, turned = ic * outs, step = std::max(1, CONV2D_FOLD_STEP / iw), most = std::min(ih, step + kh - 1);
+
+    ggml_cuda_pool_alloc<half>  x_half(ctx.pool(), ggml_nelements(input)), taps(ctx.pool(), turned);
+    ggml_cuda_pool_alloc<float> planes(ctx.pool(), int64_t(most) * iw * outs);
+    ggml_get_to_fp16_cuda(input->type)(input->data, x_half.get(), ggml_nelements(input), stream);
+    if (kernel->type == GGML_TYPE_F16) {
+        conv2d_turn_taps<<<(turned + 255) / 256, 256, 0, stream>>>((const half *) kernel->data, taps.get(), ic, kw * kh, turned);
+    } else {
+        conv2d_turn_taps<<<(turned + 255) / 256, 256, 0, stream>>>((const float *) kernel->data, taps.get(), ic, kw * kh, turned);
+    }
+    const float    one = 1.0f, zero = 0.0f;
+    cublasHandle_t cublas = ctx.cublas_handle();
+    for (int64_t n = 0; n < input->ne[3]; ++n) {
+        const half * x = x_half.get() + n * ic * iw * ih;
+        float *      y = (float *) dst->data + n * oc * ow * oh;
+        for (int row = 0; row < oh; row += step) {
+            conv2d_fold f = { iw, ow, oh, kw, kh, px, py, row, std::min(step, oh - row), 0, 0 };
+            f.from = std::max(0, row - py);
+            f.upto = std::min(ih, row + f.rows + kh - 1 - py);
+            const int held = iw * (f.upto - f.from), total = ow * f.rows * oc;
+            CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N, held, outs, ic, &one, x + int64_t(f.from) * iw, CUDA_R_16F, iw * ih, taps.get(),
+                CUDA_R_16F, ic, &zero, planes.get(), CUDA_R_32F, held, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            conv2d_fold_taps<<<(total + 255) / 256, 256, 0, stream>>>(planes.get(), y, f, total);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * kernel = dst->src[0];
     const ggml_tensor * input  = dst->src[1];
@@ -397,6 +470,11 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const bool    padded_fits = padded_w > 0 && padded_w <= limit && padded_h > 0 && padded_h <= limit &&
                              padded_w * padded_h <= limit && IC * B <= limit / (padded_w * padded_h);
     const bool kernel_ok = kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_F32;
+    if (GGML_CUDA_CC_IS_NVIDIA(device.cc) && fast_fp16_hardware_available(device.cc) && !pointwise && OC * KW * KH <= 128 && IC >= 32 &&
+        ST_X == 1 && ST_Y == 1 && DL_X == 1 && DL_Y == 1 && PD_X >= 0 && PD_X < KW && PD_Y >= 0 && PD_Y < KH && OW * OH >= 4096 && ggml_nelements(input) <= limit) {
+        conv2d_few_outputs(ctx, kernel, input, dst, PD_X, PD_Y);
+        return;
+    }
     if (kernel_ok && (use_mma || use_blas || use_simt) && (use_blas || !small_conv) &&
         ggml_nelements(input) <= limit && ggml_nelements(kernel) <= limit && total <= limit && padded_fits &&
         PD_X >= 0 && PD_Y >= 0 && ST_X > 0 && ST_Y > 0 && DL_X > 0 && DL_Y > 0 &&

@@ -2241,6 +2241,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
                 // nop
             } break;
         case GGML_OP_AXIAL_BLOCK:
+        case GGML_OP_SNAKE_BLOCK:
         case GGML_OP_COUNT:
             {
                 GGML_ABORT("fatal error");

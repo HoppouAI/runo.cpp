@@ -1095,6 +1095,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GRU",
     "LANE_CONV",
     "AXIAL_BLOCK",
+    "SNAKE_BLOCK",
     "RWKV_WKV7",
     "SOLVE_TRI",
     "GATED_DELTA_NET",
@@ -1124,7 +1125,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1215,6 +1216,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "gru(x, r, b)",
     "lane_conv(x, k, taps, b)",
     "axial_block(x, pack, turn, bias)",
+    "snake_block(x, a, b, w, wb, up, skip, bias)",
     "rwkv_wkv7(r, w, k, v, a, b, s)",
     "A X = B, A triangular, solve X",
     "gated_delta_net(q, k, v, g, beta, s)",
@@ -1244,7 +1246,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6093,6 +6095,49 @@ struct ggml_tensor * ggml_axial_block(
     result->src[1] = pack;
     result->src[2] = turn;
     result->src[3] = bias;
+
+    return result;
+}
+
+// ggml_snake_block
+
+struct ggml_tensor * ggml_snake_block(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * alpha,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * conv,
+        struct ggml_tensor  * conv_b,
+        struct ggml_tensor  * up,
+        struct ggml_tensor  * skip,
+        struct ggml_tensor  * bias,
+        int                   stride_freq,
+        int                   stride_time,
+        enum ggml_type        type) {
+    const int phases = stride_freq*stride_time;
+
+    GGML_ASSERT(x->type == GGML_TYPE_F16 && x->nb[0] == sizeof(ggml_fp16_t) && x->nb[1] == x->ne[0]*x->nb[0] && x->nb[2] == x->ne[1]*x->nb[1]);
+    GGML_ASSERT(alpha->type == GGML_TYPE_F32 && ggml_nelements(alpha) == x->ne[0] && beta->type == GGML_TYPE_F32 && ggml_nelements(beta) == x->ne[0]);
+    GGML_ASSERT(conv->ne[0] == 3 && conv->ne[1] == 3 && conv->ne[2] == x->ne[2]);
+    GGML_ASSERT(up->ne[0] == (stride_freq > 1 ? 2 : 3) && up->ne[1] == (stride_time > 1 ? 2 : 3) && up->ne[2] == conv->ne[3] && up->ne[3] == skip->ne[3]*phases);
+    GGML_ASSERT(skip->ne[0] == 1 && skip->ne[1] == 1 && skip->ne[2] == x->ne[2] && stride_freq >= stride_time);
+    GGML_ASSERT(conv_b->type == GGML_TYPE_F32 && ggml_nelements(conv_b) == conv->ne[3] && bias->type == GGML_TYPE_F32 && ggml_nelements(bias) == skip->ne[3]);
+    GGML_ASSERT(type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, type, x->ne[0]*stride_freq, x->ne[1]*stride_time, skip->ne[3], x->ne[3]);
+
+    ggml_set_op_params_i32(result, 0, stride_freq);
+    ggml_set_op_params_i32(result, 1, stride_time);
+
+    result->op     = GGML_OP_SNAKE_BLOCK;
+    result->src[0] = x;
+    result->src[1] = alpha;
+    result->src[2] = beta;
+    result->src[3] = conv;
+    result->src[4] = conv_b;
+    result->src[5] = up;
+    result->src[6] = skip;
+    result->src[7] = bias;
 
     return result;
 }

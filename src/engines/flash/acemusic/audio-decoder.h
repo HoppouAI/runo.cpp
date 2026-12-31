@@ -146,6 +146,16 @@ static struct ggml_tensor * audio_decoder_snake(struct ggml_context * ctx,
     return ggml_add(ctx, x, ggml_mul(ctx, ggml_sqr(ctx, wave), inverse_beta));
 }
 
+// full precision, half here was the biggest error of the whole decoder
+static struct ggml_tensor * audio_decoder_linear(struct ggml_context * ctx,
+                                                 struct ggml_tensor *  w,
+                                                 struct ggml_tensor *  b,
+                                                 struct ggml_tensor *  x) {
+    struct ggml_tensor * y = ggml_mul_mat(ctx, w, x);
+    ggml_prec_set_acc(y, GGML_PREC_F32);
+    return ggml_add(ctx, y, b);
+}
+
 // x: [frequency, time, channels], kernel: [k, k, in, out], stride 1.
 static struct ggml_tensor * audio_decoder_conv(struct ggml_context * ctx,
                                                struct ggml_tensor *  kernel,
@@ -206,6 +216,28 @@ static struct ggml_tensor * audio_decoder_block(struct ggml_context *     ctx,
     return audio_decoder_bias(ctx, ggml_add(ctx, h, shortcut), b.bias);
 }
 
+static struct ggml_tensor * audio_decoder_fused(struct ggml_context *     ctx,
+                                                const AudioDecoderBlock & b,
+                                                struct ggml_tensor *      x,
+                                                enum ggml_type            type) {
+    return ggml_snake_block(ctx, x, b.alpha, b.inverse_beta, b.conv1_w, b.conv1_b, b.upsample_w, b.shortcut_w, b.bias,
+                            b.stride_freq, b.stride_time, type);
+}
+
+// whether the card runs a whole block as one op
+static bool audio_decoder_can_fuse(const AudioDecoder * m) {
+    const char * env = getenv("RUNO_FLASH_FUSED_DECODER");
+    if (!m->backends.has_gpu || (env && !strcmp(env, "0"))) {
+        return false;
+    }
+    struct ggml_context * ctx = ggml_init({ 8 * ggml_tensor_overhead(), NULL, true });
+    const auto &          b   = m->block[7];
+    struct ggml_tensor *  x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, b.alpha->ne[0], 4, b.conv1_w->ne[2]);
+    const bool ok = ggml_backend_supports_op(m->backends.backend, audio_decoder_fused(ctx, b, x, GGML_TYPE_F32));
+    ggml_free(ctx);
+    return ok;
+}
+
 static void audio_decoder_build(AudioDecoder * m, int frames) {
     if (m->graph_ctx) {
         ggml_backend_sched_reset(m->sched);
@@ -219,29 +251,32 @@ static void audio_decoder_build(AudioDecoder * m, int frames) {
     m->input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m->latent_channels, frames);
     ggml_set_input(m->input);
 
-    struct ggml_tensor * shortcut = ggml_add(ctx, ggml_mul_mat(ctx, m->shortcut_w, m->input), m->shortcut_b);
+    struct ggml_tensor * shortcut = audio_decoder_linear(ctx, m->shortcut_w, m->shortcut_b, m->input);
     struct ggml_tensor * z        = audio_decoder_snake(ctx, m->input, m->act_alpha, m->act_inverse_beta);
-    z                             = ggml_add(ctx, ggml_mul_mat(ctx, m->conv1_w, z), m->conv1_b);
+    z                             = audio_decoder_linear(ctx, m->conv1_w, m->conv1_b, z);
     z                             = audio_decoder_snake(ctx, z, m->act2_alpha, m->act2_inverse_beta);
-    z                             = ggml_add(ctx, ggml_mul_mat(ctx, m->conv2_w, z), m->conv2_b);
+    z                             = audio_decoder_linear(ctx, m->conv2_w, m->conv2_b, z);
     z                             = ggml_add(ctx, z, shortcut);  // [64 * width, frames]
 
     // Bottleneck channel c * 8 + f is frequency bin f of 2-D channel c.
     const int bins = 8;
     z              = ggml_reshape_3d(ctx, z, bins, z->ne[0] / bins, frames);
     z              = ggml_cont(ctx, ggml_permute(ctx, z, 0, 2, 1, 3));  // [frequency, time, channels]
-    z              = audio_decoder_block(ctx, m->block[0], z);
+    const bool fused = audio_decoder_can_fuse(m);
+    z = fused ? audio_decoder_fused(ctx, m->block[0], ggml_cast(ctx, z, GGML_TYPE_F16), GGML_TYPE_F16) :
+                audio_decoder_block(ctx, m->block[0], z);
 
     // The first half of the channels continues as the left stream, the second as the right.
     const int64_t        half      = z->ne[2] / 2;
     struct ggml_tensor * stream[2] = {
-        ggml_cont(ctx, ggml_view_3d(ctx, z, z->ne[0], z->ne[1], half, z->nb[1], z->nb[2], 0)),
-        ggml_cont(ctx, ggml_view_3d(ctx, z, z->ne[0], z->ne[1], half, z->nb[1], z->nb[2], (size_t) half * z->nb[2])),
+        ggml_view_3d(ctx, z, z->ne[0], z->ne[1], half, z->nb[1], z->nb[2], 0),
+        ggml_view_3d(ctx, z, z->ne[0], z->ne[1], half, z->nb[1], z->nb[2], (size_t) half * z->nb[2]),
     };
     for (int side = 0; side < 2; side++) {
-        struct ggml_tensor * y = stream[side];
+        struct ggml_tensor * y = fused ? stream[side] : ggml_cont(ctx, stream[side]);
         for (int i = 1; i < 8; i++) {
-            y = audio_decoder_block(ctx, m->block[i], y);
+            y = fused ? audio_decoder_fused(ctx, m->block[i], y, i == 7 ? GGML_TYPE_F32 : GGML_TYPE_F16) :
+                        audio_decoder_block(ctx, m->block[i], y);
         }
         y = audio_decoder_bias(ctx, audio_decoder_conv(ctx, m->output_w, y, 3), m->output_b);
         ggml_set_output(y);
