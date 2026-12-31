@@ -21,7 +21,7 @@ This is the engine behind [Runo](https://github.com/HoppouAI/Runo), our music ap
 | **YuE2** | Writes a lead sheet and sings it. Comes with the SheetSage2 and SheetSage2-Refined transcribers, the YuE2 VAE and the audio tokenizers. | 8 GB for 3B, 10 GB or more for FTW 4.6B |
 | **Lyrics aligner** | Places each lyric line on a finished song, so lyrics can follow along while it plays. | small, fits next to the others |
 | **Voice conversion** | Sings a vocal again with a trained voice, HSVC and RVC (v1 and v2) both work. It keeps the melody, timing and words of the take you give it. | about 1.2 GB |
-| **Studio** | Hears which effects are on a vocal, so Runo Studio can copy the effects of one vocal onto another. | about 1 GB while it listens |
+| **Studio** | Hears which effects are on a vocal, so Runo Studio can copy the effects of one vocal onto another. Also turns recordings into MIDI notes with Dettato: one instrument, drums, or a whole mix with a track per instrument. | about 1 GB while it listens, 2 to 5 GB for notes |
 
 An engine only starts when you give it models, so you can run just the one you want.
 
@@ -129,7 +129,7 @@ Composer LoRAs get mixed into the weights when a song asks for one, so songs wit
 | `--lyrics-model <gguf>` | Loads the lyrics aligner |
 | `--voice-models <dir>` | Folder with `hsvc-shared.gguf`, `hsvc-rmvpe.gguf`, `rvc-contentvec.gguf` and your voices, one gguf each |
 | `--voice-gpu <n>` | Puts voice conversion and the studio models on the n-th card |
-| `--studio-models <dir>` | Folder with `studio-afx-rep.gguf` and `studio-fx-encoder.gguf`, one of them is enough |
+| `--studio-models <dir>` | Folder with `studio-afx-rep.gguf` and `studio-fx-encoder.gguf`, one of them is enough, and `studio-dettato.gguf` for notes |
 | `--flash-memory keep\|fit\|low` | Keep both Flash models in memory, take turns when they do not fit, or keep one at a time |
 | `--flash-prewarm`, `--flash-idle-unload <sec>` | Load Flash at startup, unload it after it sits idle |
 
@@ -152,6 +152,8 @@ The server routes:
 | `POST /studio/effects/listen` | Takes equally long vocal clips, returns a vector per model that is close for clips with similar effects |
 | `GET /studio/status` | Which effect models are in the folder and if they are loaded |
 | `POST /studio/models`, `POST /studio/release` | Points it at another folder, and unloads the models |
+| `POST /studio/notes` | Takes raw f32 audio, returns the notes that are played in it |
+| `GET /studio/notes/status` | If the note models are there, and how far the current recording is |
 
 Each engine's own routes sit under its prefix:
 
@@ -173,6 +175,8 @@ The voice file itself says if it is HSVC or RVC, the request is the same. RVC vo
 
 `/studio/effects/listen` takes an `audio` part with raw f32 stereo audio at 48 kHz, all clips back to back, and a `request` part like `{ "clips": 6, "keep": true }`. Clips can be 1 to 30 seconds long. Every model answers with unit vectors, so the dot product of two of them says how alike the effects are, 1 is the same. Compare vectors of the same model and part only. `models` in the request points it at another folder, `keep` leaves the models loaded for the next call.
 
+`/studio/notes` takes an `audio` part with raw f32 audio and a `request` part like `{ "mode": "mix", "rate": 44100, "channels": 2 }`. `mode` is `notes` for one instrument or voice, `drums` for a drum track, or `mix` for a whole song, which comes back sorted into one track per instrument plus drums. Every track has a `name`, its General MIDI `program`, `drums` and `notes`, and a note is `[start, end, pitch, velocity]` with the times in seconds. `cents` says how far the recording sits from A 440. `file` points it at a gguf somewhere else, `keep` leaves the models loaded. Drums need audio at 40 kHz or more in `mix`, there are no cymbals in anything lower. The velocities are ours, worked out from how loud each note is, since Dettato itself does not predict them for instruments.
+
 Jobs work the same way everywhere: post to `synth`, get an id back, then poll `job?id=` or watch the websocket. While an engine is still loading its routes answer 503 with its state, so you can poll `/<engine>/health` until it is ready.
 
 ## Converting models
@@ -190,6 +194,7 @@ The `scripts` folder turns the original checkpoints into the gguf files the serv
 | `convert_rvc.py` | `rvc-contentvec.gguf`, the content model most RVC voices use |
 | `convert_hsvc.py` | `voice` turns a trained HSVC voice (`.pth`) into a gguf, `shared` makes the one file every voice needs from SpIn v2 and HSPE, `rmvpe` makes the better pitch model from `rmvpe.pt` |
 | `convert_fx_encoder.py` | `studio-afx-rep.gguf` and `studio-fx-encoder.gguf`, the models that hear effects |
+| `convert_dettato.py` | `studio-dettato.gguf`, all four Dettato models in one file |
 
 ## Credits
 
@@ -216,6 +221,7 @@ runo.cpp only exists because of these projects:
 | [RMVPE](https://github.com/Dream-High/RMVPE) | Haojie Wei and others, weights from [lj1995](https://huggingface.co/lj1995/VoiceConversionWebUI) | Apache-2.0 code, weights shared as MIT | Finds the melody for voice conversion |
 | [AFx-Rep](https://huggingface.co/csteinmetz1/afx-rep), from [ST-ITO](https://github.com/csteinmetz1/st-ito) | Christian Steinmetz and others | Apache-2.0 | Hears the effects on a vocal |
 | [Fx-Encoder++](https://github.com/SonyResearch/Fx-Encoder_PlusPlus) | Sony Research | CC BY-NC 4.0, non commercial | Hears the effects on a vocal, strongest on reverb |
+| [Dettato](https://github.com/kobimusic/dettato), [its models](https://huggingface.co/collections/kobimusic/dettato) | [KobiMusic](https://kobi.music) | Apache-2.0 | Turns recordings into notes, our port follows their code |
 | [BS-RoFormer](https://github.com/lucidrains/BS-RoFormer) | Phil Wang, the UVR and MSST communities | MIT | Stem separation and its checkpoints |
 | [Stem Fission](https://github.com/facebookresearch/stem-fission) | Meta, with an audio encoder from [PupuM2D](https://github.com/sizigi/PupuM2D) | MIT | Stem separation and dereverb |
 | [Ultimate Vocal Remover](https://github.com/Anjok07/ultimatevocalremovergui) | Anjok07, aufr33 and tsurumeso, De-Echo weights by FoxJoy | MIT code, no license stated for the weights | Takes the echo off a vocal |

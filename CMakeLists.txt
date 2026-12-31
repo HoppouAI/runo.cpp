@@ -145,7 +145,7 @@ add_library(runo-rvc STATIC
 target_include_directories(runo-rvc PRIVATE src/engines/rvc)
 runo_engine(runo-rvc)
 
-add_executable(runo-server src/server/main.cpp src/server/logs.cpp src/server/lyrics.cpp src/server/voice.cpp src/server/studio.cpp)
+add_executable(runo-server src/server/main.cpp src/server/logs.cpp src/server/lyrics.cpp src/server/voice.cpp src/server/studio.cpp src/server/midi.cpp)
 target_link_libraries(runo-server PRIVATE runo-ace runo-yue2 runo-flash runo-rvc)
 runo_engine(runo-server)
 if(WIN32)

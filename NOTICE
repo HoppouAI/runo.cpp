@@ -12,6 +12,7 @@ Parts of it come from other projects and keep their own licenses, copies are in 
 - src/engines/hsvc ports the inference code of https://github.com/IAHispano/HSVC (MIT, Copyright (c) 2026 AI Hispano), see licenses/hsvc.LICENSE.
 - src/engines/rvc is adapted from RVC.cpp, our own C++ port (MIT), see licenses/RVC.cpp.LICENSE. It follows https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI (MIT) and https://github.com/IAHispano/Applio (MIT).
 - src/engines/hsvc/rmvpe.h runs the RMVPE model of https://github.com/Dream-High/RMVPE (Apache-2.0).
+- src/engines/midi ports https://github.com/kobimusic/dettato (Apache-2.0, Dettato, Copyright 2026 KobiMusic), see licenses/dettato.LICENSE. This product includes software and model weights developed by KobiMusic (https://huggingface.co/kobimusic), the weights are repacked into one gguf file.
 - third_party/llama.cpp is llama.cpp and ggml (MIT), see third_party/llama.cpp/LICENSE.
 - The Linux CUDA download also carries libcudart, libcublas and libcublasLt from the NVIDIA CUDA Toolkit, unchanged and under NVIDIA's own license, see licenses/NVIDIA-CUDA.EULA.txt in that download.
 

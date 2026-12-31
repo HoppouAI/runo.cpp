@@ -91,29 +91,23 @@ struct Fft {
     }
 };
 
-// power spectrum of real frames for sizes that are a power of two, the inner loops are laid out so the compiler can vectorize them
-class PowerFft {
+inline Cpx unit_turn(int64_t k, int size) { return { (float) std::cos(-2 * kPi * (double) k / size), (float) std::sin(-2 * kPi * (double) k / size) }; }
+
+// complex fft for sizes that are a power of two, real and imaginary parts apart so the compiler can vectorize the inner loops
+class SplitFft {
   public:
     int n;
 
-    explicit PowerFft(int size) : n(size), half_(size / 2) {
-        for (int len = half_; len >= 4; len /= 4)
+    explicit SplitFft(int size) : n(size) {
+        for (int len = n; len >= 4; len /= 4)
             for (int p = 0; p < len / 4; p++)
-                for (int k = 1; k < 4; k++) turns_.push_back(turn(p * k, len));
-        for (int k = 0; k <= half_; k++) split_.push_back(turn(k, n));
+                for (int k = 1; k < 4; k++) turns_.push_back(unit_turn(p * k, len));
     }
 
-    // work keeps its memory between frames, power gets bins 0..n/2
-    void run(const float * x, std::vector<float> & work, float * power) const {
-        const int h = half_;
-        work.resize((size_t) h * 4);
-        float *ar = work.data(), *ai = ar + h, *br = ai + h, *bi = br + h;
-        for (int i = 0; i < h; i++) {
-            ar[i] = x[2 * i];
-            ai[i] = x[2 * i + 1];
-        }
+    // a goes in, b is room for as much, both get overwritten and a points at the result after
+    void run(float *& ar, float *& ai, float *& br, float *& bi) const {
         const Cpx * w   = turns_.data();
-        int         len = h, s = 1;
+        int         len = n, s = 1;
         for (; len >= 4; len /= 4, s *= 4) {
             const int m = len / 4;
             for (int p = 0; p < m; p++, w += 3) quarter(ar + s * p, ai + s * p, br + s * 4 * p, bi + s * 4 * p, s * m, s, w);
@@ -130,20 +124,10 @@ class PowerFft {
             std::swap(ar, br);
             std::swap(ai, bi);
         }
-        for (int k = 0; k <= h; k++) {
-            const int   a = k == h ? 0 : k, b = k == 0 ? 0 : h - k;
-            const float er = ar[a] + ar[b], ei = ai[a] - ai[b], dr = ar[a] - ar[b], di = ai[a] + ai[b];
-            const Cpx   t  = split_[k];
-            const float re = 0.5f * (er + t.re * di + t.im * dr), im = 0.5f * (ei + t.im * di - t.re * dr);
-            power[k]       = re * re + im * im;
-        }
     }
 
   private:
-    int              half_;
-    std::vector<Cpx> turns_, split_;
-
-    static Cpx turn(int64_t k, int size) { return { (float) std::cos(-2 * kPi * (double) k / size), (float) std::sin(-2 * kPi * (double) k / size) }; }
+    std::vector<Cpx> turns_;
 
     static void quarter(const float * __restrict xr, const float * __restrict xi, float * __restrict yr, float * __restrict yi, int gap, int s, const Cpx * w) {
         const float w1r = w[0].re, w1i = w[0].im, w2r = w[1].re, w2i = w[1].im, w3r = w[2].re, w3i = w[2].im;
@@ -161,6 +145,40 @@ class PowerFft {
             yi[q + 3 * s] = dr * w3i + di * w3r;
         }
     }
+};
+
+// power spectrum of real frames for sizes that are a power of two
+class PowerFft {
+  public:
+    int n;
+
+    explicit PowerFft(int size) : n(size), half_(size / 2), fft_(size / 2) {
+        for (int k = 0; k <= half_; k++) split_.push_back(unit_turn(k, n));
+    }
+
+    // work keeps its memory between frames, power gets bins 0..n/2
+    void run(const float * x, std::vector<float> & work, float * power) const {
+        const int h = half_;
+        work.resize((size_t) h * 4);
+        float *ar = work.data(), *ai = ar + h, *br = ai + h, *bi = br + h;
+        for (int i = 0; i < h; i++) {
+            ar[i] = x[2 * i];
+            ai[i] = x[2 * i + 1];
+        }
+        fft_.run(ar, ai, br, bi);
+        for (int k = 0; k <= h; k++) {
+            const int   a = k == h ? 0 : k, b = k == 0 ? 0 : h - k;
+            const float er = ar[a] + ar[b], ei = ai[a] - ai[b], dr = ar[a] - ar[b], di = ai[a] + ai[b];
+            const Cpx   t  = split_[k];
+            const float re = 0.5f * (er + t.re * di + t.im * dr), im = 0.5f * (ei + t.im * di - t.re * dr);
+            power[k]       = re * re + im * im;
+        }
+    }
+
+  private:
+    int              half_;
+    SplitFft         fft_;
+    std::vector<Cpx> split_;
 };
 
 inline std::vector<float> hann(int n) {

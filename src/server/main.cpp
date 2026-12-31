@@ -3,6 +3,7 @@
 #include "logs.h"
 #include "lyrics.h"
 #include "memory.h"
+#include "midi.h"
 #include "routes.h"
 #include "studio.h"
 #include "version.h"
@@ -326,7 +327,8 @@ void usage() {
             "POST /engines/<name>/start|stop|restart (optional json body {\"args\": [...]}), GET /logs,\n"
             "POST /lyrics/align, POST /lyrics/model, GET /lyrics/status for the lyrics aligner,\n"
             "POST /voice/convert, POST /voice/models, GET /voice/status for voice conversion,\n"
-            "POST /studio/effects/listen, POST /studio/models, GET /studio/status for matching effects.\n",
+            "POST /studio/effects/listen, POST /studio/models, GET /studio/status for matching effects,\n"
+            "POST /studio/notes, GET /studio/notes/status for turning recordings into notes.\n",
             RUNO_VERSION);
 }
 
@@ -403,6 +405,7 @@ int main(int argc, char ** argv) {
         const std::string own = voice_gpu.empty() ? dev : default_device(g_backend, std::atoi(voice_gpu.c_str()));
         runo::voice::configure(voice_models, own.empty() ? "CPU" : own);
         runo::studio::configure(studio_models, own.empty() ? "CPU" : own);
+        runo::notes::configure(studio_models, own.empty() ? "CPU" : own);
     }
 
     httplib::Server svr;
@@ -527,6 +530,7 @@ int main(int argc, char ** argv) {
     runo::lyrics::add_routes(svr);
     runo::voice::add_routes(svr);
     runo::studio::add_routes(svr);
+    runo::notes::add_routes(svr);
     const char * engine_route = R"(/(ace|yue2|flash)(/.*)?)";
     svr.Get(engine_route, dispatch);
     svr.Post(engine_route, dispatch);
@@ -556,6 +560,7 @@ int main(int argc, char ** argv) {
     for (int i = (int) (sizeof(g_engines) / sizeof(g_engines[0])) - 1; i >= 0; i--) run_stop(g_engines[i]);
     runo::voice::release();
     runo::studio::release();
+    runo::notes::release();
     fprintf(stderr, "[runo] bye\n");
     runo::logs_stop();
     return rc;
