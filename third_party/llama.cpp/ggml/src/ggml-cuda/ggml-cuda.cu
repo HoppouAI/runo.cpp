@@ -4560,7 +4560,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_RWKV_WKV7:
             return true;
         case GGML_OP_LANE_CONV:
-            return op->src[0]->ne[0] % 4 == 0 && ggml_nelements(op) < (int64_t) INT_MAX*2;
+            for (int i = 0; i < (int) op->src[2]->ne[1]; i++) {
+                if (std::abs(ggml_get_op_params_i32(op, 1 + i)) > 127) return false;
+            }
+            return op->src[2]->ne[1] <= 16 && op->src[0]->ne[0] % 4 == 0 && ggml_nelements(op) < (int64_t) INT_MAX*2;
         case GGML_OP_GRU:
             return op->src[1]->type == GGML_TYPE_F16 && fast_fp16_hardware_available(ggml_cuda_info().devices[dev_ctx->device].cc);
         case GGML_OP_GATED_DELTA_NET:
