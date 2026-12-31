@@ -222,7 +222,7 @@ struct State {
     JobQueue                jobs{ 16 };
     Models                  models;
     std::filesystem::path   loras;
-    std::string             version = "0.7.0";
+    std::string             version = "0.8.0";
     Residency               mem;
     Phases                  phases;
     std::mutex              lora_mu;

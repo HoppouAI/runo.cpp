@@ -14,7 +14,7 @@ struct ServerState {
     LogRing    logs;
     std::string webui_gz;    // empty when the ui was not embedded
     std::string webui_file;  // dev override, served uncompressed from disk on every request
-    std::string version = "0.7.0";
+    std::string version = "0.8.0";
 };
 
 void register_routes(runo::Routes & svr, ServerState & state);
