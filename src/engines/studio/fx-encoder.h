@@ -43,9 +43,16 @@ class FxEncoder {
 
     std::vector<std::string> parts() const { return mid_side ? std::vector<std::string>{ "mid", "side" } : std::vector<std::string>{ "stereo" }; }
 
-    // one unit vector per part for every clip, clips are 48 kHz
-    std::vector<std::vector<std::vector<float>>> listen(const std::vector<Clip> & clips) {
-        std::vector<std::vector<float>> sound;
+    // two log mel pictures per clip, a and b are left and right or mid and side
+    struct Pictures {
+        size_t             clips  = 0;
+        int                frames = 0;
+        std::vector<float> data;
+    };
+
+    // clips are 48 kHz, this part only uses the cpu and several requests can do it at once
+    Pictures draw(const std::vector<Clip> & clips) const {
+        Pictures out;
         for (const Clip & c : clips) {
             std::vector<float> l = hsvc::resample(c.left, 48000, rate), r = hsvc::resample(c.right, 48000, rate);
             float              top = 1e-8f;
@@ -55,12 +62,21 @@ class FxEncoder {
                 l[i] = mid_side ? (a + b) / 2 : a;
                 r[i] = mid_side ? (a - b) / 2 : b;
             }
-            sound.push_back(std::move(l));
-            sound.push_back(std::move(r));
+            out.frames       = (int) (l.size() / hop_) + 1;
+            const size_t one = (size_t) out.frames * mels_, at = out.data.size();
+            out.data.resize(at + one * 2);
+            picture(l, out.data.data() + at, out.frames);
+            picture(r, out.data.data() + at + one, out.frames);
+            out.clips++;
         }
+        return out;
+    }
+
+    // one unit vector per part for every clip
+    std::vector<std::vector<std::vector<float>>> listen(const Pictures & seen) {
         std::vector<std::vector<std::vector<float>>> out;
         const size_t                                 step = mid_side ? kImages / 2 : kImages;
-        for (size_t at = 0; at < clips.size(); at += step) run(sound, at, std::min(step, clips.size() - at), out);
+        for (size_t at = 0; at < seen.clips; at += step) run(seen, at, std::min(step, seen.clips - at), out);
         return out;
     }
 
@@ -121,14 +137,12 @@ class FxEncoder {
         }, 16);
     }
 
-    void run(const std::vector<std::vector<float>> & sound, size_t first, size_t count, std::vector<std::vector<std::vector<float>>> & out) {
-        const int          frames = (int) (sound[0].size() / hop_) + 1, channels = mid_side ? 1 : 2, images = (int) count * 2 / channels;
-        const size_t       one    = (size_t) frames * mels_;
-        std::vector<float> pictures(one * count * 2);
-        for (size_t i = 0; i < count * 2; i++) picture(sound[first * 2 + i], pictures.data() + i * one, frames);
+    void run(const Pictures & seen_, size_t first, size_t count, std::vector<std::vector<std::vector<float>>> & out) {
+        const int     channels = mid_side ? 1 : 2, images = (int) count * 2 / channels;
+        const float * pictures = seen_.data.data() + first * 2 * (size_t) seen_.frames * mels_;
 
         hsvc::Graph   g(dev_);
-        ggml_tensor * x = g.input(pictures.data(), GGML_TYPE_F32, mels_, frames, channels, images);
+        ggml_tensor * x = g.input(pictures, GGML_TYPE_F32, mels_, seen_.frames, channels, images);
         for (int b = 0; b < 6; b++) {
             for (int c = 0; c < 2; c++) {
                 const std::string at = "block." + std::to_string(b) + "." + std::to_string(c);

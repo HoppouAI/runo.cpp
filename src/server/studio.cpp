@@ -30,20 +30,13 @@ struct Loaded {
         for (const auto & e : ears) sum += e->bytes();
         return sum;
     }
-
-    void drop() {
-        ears.clear();
-        files.clear();
-        device.reset();
-        where.clear();
-    }
 };
 
-std::mutex        g_mu;  // held while the models listen
-std::mutex        g_info;
-std::string       g_dir, g_device;
-std::atomic<bool> g_loaded{ false };
-Loaded            g_model;
+std::mutex              g_mu;  // held while the models load or listen
+std::mutex              g_info;
+std::string             g_dir, g_device;
+std::atomic<bool>       g_loaded{ false };
+std::shared_ptr<Loaded> g_model;
 
 std::string utf8(const fs::path & p) {
     const auto s = p.u8string();
@@ -88,8 +81,8 @@ json status() {
 }
 
 void unload() {
-    if (g_model.device) fprintf(stderr, "[studio] unloaded the effect listeners\n");
-    g_model.drop();
+    if (g_model) fprintf(stderr, "[studio] unloaded the effect listeners\n");
+    g_model.reset();
     g_loaded = false;
 }
 
@@ -101,15 +94,18 @@ void load(const std::vector<Entry> & found, const std::string & where) {
         files.push_back(e.file);
         need += (size_t) fs::file_size(fs::u8path(e.file), ec);
     }
-    if (g_model.device && g_model.where == where && g_model.files == files) return;
-    g_model.drop();
+    if (g_model && g_model->where == where && g_model->files == files) return;
+    g_model.reset();
+    g_loaded = false;
     if (where != "CPU") runo::memory_make_room("studio", need + ((size_t) 1024 << 20), where);
-    g_model.device = std::make_unique<hsvc::Device>(where);
-    g_model.where  = where;
-    for (const std::string & f : files) g_model.ears.push_back(std::make_unique<FxEncoder>(f, *g_model.device));
-    g_model.files = files;
-    g_loaded      = true;
-    fprintf(stderr, "[studio] loaded %zu effect listeners on %s (%.0f MB)\n", files.size(), ggml_backend_name(g_model.device->gpu), (double) g_model.bytes() / 1048576.0);
+    auto made    = std::make_shared<Loaded>();
+    made->device = std::make_unique<hsvc::Device>(where);
+    made->where  = where;
+    for (const std::string & f : files) made->ears.push_back(std::make_unique<FxEncoder>(f, *made->device));
+    made->files = files;
+    g_model     = made;
+    g_loaded    = true;
+    fprintf(stderr, "[studio] loaded %zu effect listeners on %s (%.0f MB)\n", files.size(), ggml_backend_name(made->device->gpu), (double) made->bytes() / 1048576.0);
 }
 
 void listen(const httplib::Request & req, httplib::Response & res) {
@@ -165,20 +161,33 @@ void listen(const httplib::Request & req, httplib::Response & res) {
             clips[c].right[i] = std::isfinite(pair[1]) ? pair[1] : 0.0f;
         }
     }
-    std::lock_guard<std::mutex> lock(g_mu);
+    std::shared_ptr<Loaded> model;
     try {
         const auto t0 = std::chrono::steady_clock::now();
-        load(found, where.empty() ? "CPU" : where);
-        json models = json::array();
-        for (auto & e : g_model.ears) models.push_back({ { "name", e->name }, { "parts", e->parts() }, { "clips", e->listen(clips) } });
+        {
+            std::lock_guard<std::mutex> lock(g_mu);
+            load(found, where.empty() ? "CPU" : where);
+            model = g_model;
+        }
+        std::vector<FxEncoder::Pictures> pictures;
+        for (const auto & e : model->ears) pictures.push_back(e->draw(clips));
+        std::lock_guard<std::mutex> lock(g_mu);
+        json                        models = json::array();
+        for (size_t i = 0; i < model->ears.size(); i++) {
+            FxEncoder & e = *model->ears[i];
+            models.push_back({ { "name", e.name }, { "parts", e.parts() }, { "clips", e.listen(pictures[i]) } });
+        }
         const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         reply(res, 200, { { "models", models }, { "took", took } });
+        model.reset();
+        if (!keep) unload();
     } catch (const std::exception & ex) {
         fprintf(stderr, "[studio] failed: %s\n", ex.what());
-        keep = false;
         reply(res, 500, { { "error", ex.what() } });
+        model.reset();
+        std::lock_guard<std::mutex> lock(g_mu);
+        unload();
     }
-    if (!keep) unload();
 }
 
 }  // namespace
@@ -191,8 +200,8 @@ void configure(const std::string & models_dir, const std::string & device) {
 
 size_t release() {
     std::unique_lock<std::mutex> lock(g_mu, std::try_to_lock);
-    if (!lock.owns_lock() || !g_model.device) return 0;
-    const size_t bytes = g_model.bytes();
+    if (!lock.owns_lock() || !g_model) return 0;
+    const size_t bytes = g_model->bytes();
     unload();
     return bytes;
 }
