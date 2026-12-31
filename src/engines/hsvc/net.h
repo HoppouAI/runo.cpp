@@ -185,10 +185,10 @@ struct Graph {
             ggml_build_forward_expand(gr, t);
         }
         ggml_backend_sched_reset(dev.sched);
-        if (!ggml_backend_sched_alloc_graph(dev.sched, gr)) throw std::runtime_error("out of memory converting the voice");
+        if (!ggml_backend_sched_alloc_graph(dev.sched, gr)) throw std::runtime_error("out of memory running the model");
         for (auto & [t, data] : inputs)
             if (t->buffer) ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
-        if (ggml_backend_sched_graph_compute(dev.sched, gr) != GGML_STATUS_SUCCESS) throw std::runtime_error("the voice model failed to run");
+        if (ggml_backend_sched_graph_compute(dev.sched, gr) != GGML_STATUS_SUCCESS) throw std::runtime_error("the model failed to run");
     }
 
     static void read(ggml_tensor * t, std::vector<float> & out) {

@@ -21,6 +21,7 @@ This is the engine behind [Runo](https://github.com/HoppouAI/Runo), our music ap
 | **YuE2** | Writes a lead sheet and sings it. Comes with the SheetSage2 and SheetSage2-Refined transcribers, the YuE2 VAE and the audio tokenizers. | 8 GB for 3B, 10 GB or more for FTW 4.6B |
 | **Lyrics aligner** | Places each lyric line on a finished song, so lyrics can follow along while it plays. | small, fits next to the others |
 | **Voice conversion** | Sings a vocal again with a trained voice, HSVC and RVC (v1 and v2) both work. It keeps the melody, timing and words of the take you give it. | about 1.2 GB |
+| **Studio** | Hears which effects are on a vocal, so Runo Studio can copy the effects of one vocal onto another. | about 1 GB while it listens |
 
 An engine only starts when you give it models, so you can run just the one you want.
 
@@ -127,7 +128,8 @@ Composer LoRAs get mixed into the weights when a song asks for one, so songs wit
 | `--flash-helper-device <name>`, `--yue2-helper-device <name>` | Same, by device name |
 | `--lyrics-model <gguf>` | Loads the lyrics aligner |
 | `--voice-models <dir>` | Folder with `hsvc-shared.gguf`, `hsvc-rmvpe.gguf`, `rvc-contentvec.gguf` and your voices, one gguf each |
-| `--voice-gpu <n>` | Puts voice conversion on the n-th card |
+| `--voice-gpu <n>` | Puts voice conversion and the studio models on the n-th card |
+| `--studio-models <dir>` | Folder with `studio-afx-rep.gguf` and `studio-fx-encoder.gguf`, one of them is enough |
 | `--flash-memory keep\|fit\|low` | Keep both Flash models in memory, take turns when they do not fit, or keep one at a time |
 | `--flash-prewarm`, `--flash-idle-unload <sec>` | Load Flash at startup, unload it after it sits idle |
 
@@ -147,6 +149,9 @@ The server routes:
 | `POST /voice/convert` | Takes raw f32 audio and a voice, returns the vocal sung by that voice as a 48 kHz wav |
 | `GET /voice/status` | Every voice in the folder, and how far the current conversion is |
 | `POST /voice/models` | Points it at another folder, `{"path": "..."}` |
+| `POST /studio/effects/listen` | Takes equally long vocal clips, returns a vector per model that is close for clips with similar effects |
+| `GET /studio/status` | Which effect models are in the folder and if they are loaded |
+| `POST /studio/models`, `POST /studio/release` | Points it at another folder, and unloads the models |
 
 Each engine's own routes sit under its prefix:
 
@@ -166,6 +171,8 @@ Each engine's own routes sit under its prefix:
 
 The voice file itself says if it is HSVC or RVC, the request is the same. RVC voices need `hsvc-rmvpe.gguf` and the content model they were trained with, which is `rvc-contentvec.gguf` for most of them and the SpIn v2 inside `hsvc-shared.gguf` for the rest. They skip `breath` and `pitch_model` and take two more settings: `protect` goes from 0 to 0.5 and keeps the index away from breaths and consonants, lower protects more. `loudness` goes from 0 to 1 and makes the volume follow your take. `index` starts at 0.75 for them. Runo makes the gguf from a `.pth` and its `.index` when you add the voice there.
 
+`/studio/effects/listen` takes an `audio` part with raw f32 stereo audio at 48 kHz, all clips back to back, and a `request` part like `{ "clips": 6, "keep": true }`. Clips can be 1 to 30 seconds long. Every model answers with unit vectors, so the dot product of two of them says how alike the effects are, 1 is the same. Compare vectors of the same model and part only. `models` in the request points it at another folder, `keep` leaves the models loaded for the next call.
+
 Jobs work the same way everywhere: post to `synth`, get an id back, then poll `job?id=` or watch the websocket. While an engine is still loading its routes answer 503 with its state, so you can poll `/<engine>/health` until it is ready.
 
 ## Converting models
@@ -180,6 +187,7 @@ The `scripts` folder turns the original checkpoints into the gguf files the serv
 | `convert_stem_fission.py` | Stem Fission Small, Large and dereverb as F16, Q8 or Q4 |
 | `convert_rvc.py` | `rvc-contentvec.gguf`, the content model most RVC voices use |
 | `convert_hsvc.py` | `voice` turns a trained HSVC voice (`.pth`) into a gguf, `shared` makes the one file every voice needs from SpIn v2 and HSPE, `rmvpe` makes the better pitch model from `rmvpe.pt` |
+| `convert_fx_encoder.py` | `studio-afx-rep.gguf` and `studio-fx-encoder.gguf`, the models that hear effects |
 
 ## Credits
 
@@ -204,6 +212,8 @@ runo.cpp only exists because of these projects:
 | [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI), [Applio](https://github.com/IAHispano/Applio) | RVC-Project, IAHispano | MIT | What our RVC port follows |
 | [ContentVec](https://github.com/auspicious3000/contentvec) | Kaizhi Qian and others | MIT | Hears what is sung for RVC voices |
 | [RMVPE](https://github.com/Dream-High/RMVPE) | Haojie Wei and others, weights from [lj1995](https://huggingface.co/lj1995/VoiceConversionWebUI) | Apache-2.0 code, weights shared as MIT | Finds the melody for voice conversion |
+| [AFx-Rep](https://huggingface.co/csteinmetz1/afx-rep), from [ST-ITO](https://github.com/csteinmetz1/st-ito) | Christian Steinmetz and others | Apache-2.0 | Hears the effects on a vocal |
+| [Fx-Encoder++](https://github.com/SonyResearch/Fx-Encoder_PlusPlus) | Sony Research | CC BY-NC 4.0, non commercial | Hears the effects on a vocal, strongest on reverb |
 | [BS-RoFormer](https://github.com/lucidrains/BS-RoFormer) | Phil Wang, the UVR and MSST communities | MIT | Stem separation and its checkpoints |
 | [Stem Fission](https://github.com/facebookresearch/stem-fission) | Meta, with an audio encoder from [PupuM2D](https://github.com/sizigi/PupuM2D) | MIT | Stem separation and dereverb |
 | [cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [yyjson](https://github.com/ibireme/yyjson), [minimp3](https://github.com/lieff/minimp3), [dr_libs](https://github.com/mackron/dr_libs) | their authors | MIT and similar | The server, json, mp3 and wav handling |
@@ -222,4 +232,5 @@ Model weights keep their own licenses, so read them before you ship anything:
 | YuE2 and SheetSage2 | Non commercial (CC BY-NC 4.0 or similar) |
 | YuE2-RS-FTW-4.6B | [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). Non commercial, and merges or fine-tunes made from it have to keep the same license |
 | HSVC voices and the HSPE pitch model | Non commercial. The voices start from a base model trained partly on non commercial recordings |
+| Fx-Encoder++ | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/), non commercial. Leave its file out and the studio part runs on AFx-Rep alone |
 | Everything else | See the credits table above |

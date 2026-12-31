@@ -4,6 +4,7 @@
 #include "lyrics.h"
 #include "memory.h"
 #include "routes.h"
+#include "studio.h"
 #include "version.h"
 #include "voice.h"
 
@@ -307,7 +308,7 @@ void usage() {
             "runo-server %s: every Runo engine in one process\n\n"
             "Usage: runo-server [--host 127.0.0.1] [--port 8085] [--backend auto|cuda|vulkan|metal|cpu]\n"
             "                   [--ace-models <dir>] [--yue2-models <dir>] [--flash-models <dir>] ...\n"
-            "                   [--lyrics-model <gguf>] [--voice-models <dir>]\n\n"
+            "                   [--lyrics-model <gguf>] [--voice-models <dir>] [--studio-models <dir>]\n\n"
             "Engine options take the engine name as a prefix and are handed to that engine as the\n"
             "old servers took them, for example --flash-loras <dir> or --yue2-kv-type q8_0.\n"
             "An engine starts when its models are given. --<engine>-gpu <n> picks the n-th gpu of\n"
@@ -317,7 +318,8 @@ void usage() {
             "Routes: /ace/..., /yue2/..., /flash/... are the old engine APIs. GET /health, GET /engines,\n"
             "POST /engines/<name>/start|stop|restart (optional json body {\"args\": [...]}), GET /logs,\n"
             "POST /lyrics/align, POST /lyrics/model, GET /lyrics/status for the lyrics aligner,\n"
-            "POST /voice/convert, POST /voice/models, GET /voice/status for voice conversion.\n",
+            "POST /voice/convert, POST /voice/models, GET /voice/status for voice conversion,\n"
+            "POST /studio/effects/listen, POST /studio/models, GET /studio/status for matching effects.\n",
             RUNO_VERSION);
 }
 
@@ -330,7 +332,7 @@ int main(int argc, char ** argv) {
     int         threads = 0;
     std::vector<std::string> * target = nullptr;
     std::string *              value  = nullptr;
-    std::string                port_s, threads_s, lyrics_model, voice_models, voice_gpu, unknown;
+    std::string                port_s, threads_s, lyrics_model, voice_models, voice_gpu, studio_models, unknown;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "--help" || a == "-h") {
@@ -358,6 +360,7 @@ int main(int argc, char ** argv) {
             else if (a == "--lyrics-model") value = &lyrics_model;
             else if (a == "--voice-models") value = &voice_models;
             else if (a == "--voice-gpu") value = &voice_gpu;
+            else if (a == "--studio-models") value = &studio_models;
             else {
                 unknown = a;
                 break;
@@ -392,6 +395,7 @@ int main(int argc, char ** argv) {
         runo::lyrics::configure(lyrics_model, dev.empty() ? "CPU" : dev);
         const std::string own = voice_gpu.empty() ? dev : default_device(g_backend, std::atoi(voice_gpu.c_str()));
         runo::voice::configure(voice_models, own.empty() ? "CPU" : own);
+        runo::studio::configure(studio_models, own.empty() ? "CPU" : own);
     }
 
     httplib::Server svr;
@@ -515,6 +519,7 @@ int main(int argc, char ** argv) {
     });
     runo::lyrics::add_routes(svr);
     runo::voice::add_routes(svr);
+    runo::studio::add_routes(svr);
     const char * engine_route = R"(/(ace|yue2|flash)(/.*)?)";
     svr.Get(engine_route, dispatch);
     svr.Post(engine_route, dispatch);
@@ -543,6 +548,7 @@ int main(int argc, char ** argv) {
     }
     for (int i = (int) (sizeof(g_engines) / sizeof(g_engines[0])) - 1; i >= 0; i--) run_stop(g_engines[i]);
     runo::voice::release();
+    runo::studio::release();
     fprintf(stderr, "[runo] bye\n");
     runo::logs_stop();
     return rc;
