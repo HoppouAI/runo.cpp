@@ -433,6 +433,13 @@ static ggml_tensor * bsr_norm(ggml_context * ctx, ggml_tensor * x, ggml_tensor *
     return ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-24f), g);
 }
 
+// the hint lets cuda hand f16 from op to op
+static ggml_tensor * bsr_mul(ggml_context * ctx, ggml_tensor * w, ggml_tensor * x) {
+    x = ggml_mul_mat(ctx, w, x);
+    ggml_mul_mat_set_hint(x, GGML_HINT_F16_BULK);
+    return x;
+}
+
 // one attention + ff layer on x [dim, S, B], sequences of S batched over B
 static ggml_tensor * bsr_transformer(ggml_context * ctx, ggml_cgraph * gf, const BSRConfig & c, const BSRBlock & b,
                                      ggml_tensor * x, ggml_tensor * pos, int S, int B) {
@@ -443,11 +450,14 @@ static ggml_tensor * bsr_transformer(ggml_context * ctx, ggml_cgraph * gf, const
 
     ggml_tensor * xn = bsr_norm(ctx, x, b.attn_norm);
     // attention wants q in f32 and k, v in f16, on their own cuda never has to write k and v as f32
-    ggml_tensor * qw = ggml_mul_mat(ctx, ggml_view_2d(ctx, b.qkv, c.dim, inner, b.qkv->nb[1], 0), xn);
-    ggml_tensor * kv = ggml_mul_mat(ctx, ggml_view_2d(ctx, b.qkv, c.dim, 2 * inner, b.qkv->nb[1], inner * b.qkv->nb[1]), xn);
+    ggml_tensor * qw = bsr_mul(ctx, ggml_view_2d(ctx, b.qkv, c.dim, inner, b.qkv->nb[1], 0), xn);
+    ggml_tensor * kv = bsr_mul(ctx, ggml_view_2d(ctx, b.qkv, c.dim, 2 * inner, b.qkv->nb[1], inner * b.qkv->nb[1]), xn);
     kv               = ggml_cast(ctx, kv, GGML_TYPE_F16);
+    // the gates come before the attention so everything after it can be one step
+    ggml_tensor * gates = ggml_sigmoid(ctx, ggml_add(ctx, bsr_mul(ctx, b.gate, xn), b.gate_b));
     ggml_build_forward_expand(gf, qw);
     ggml_build_forward_expand(gf, kv);
+    ggml_build_forward_expand(gf, gates);
     auto head = [&](ggml_tensor * src, int i, bool rope) {
         ggml_tensor * t = ggml_view_4d(ctx, src, D, H, S, B, (size_t) D * src->nb[0], src->nb[1], src->nb[1] * S,
                                                 (size_t) i * inner * src->nb[0]);
@@ -463,15 +473,14 @@ static ggml_tensor * bsr_transformer(ggml_context * ctx, ggml_cgraph * gf, const
     ggml_tensor * attn = ggml_flash_attn_ext(ctx, q, k, v, NULL, 1.0f / sqrtf((float) D), 0.0f, 0.0f);
     ggml_prec_set_acc(attn, GGML_PREC_F32);
 
-    ggml_tensor * gates = ggml_sigmoid(ctx, ggml_add(ctx, ggml_mul_mat(ctx, b.gate, xn), b.gate_b));
-    attn                = ggml_mul(ctx, attn, ggml_reshape_4d(ctx, gates, 1, H, S, B));
-    attn                = ggml_reshape_2d(ctx, attn, inner, (int64_t) S * B);
-    x                   = ggml_add(ctx, x, ggml_mul_mat(ctx, b.out, attn));
+    attn = ggml_mul(ctx, attn, ggml_reshape_4d(ctx, gates, 1, H, S, B));
+    attn = ggml_reshape_2d(ctx, attn, inner, (int64_t) S * B);
+    x    = ggml_add_inplace(ctx, x, bsr_mul(ctx, b.out, attn));
 
     ggml_tensor * h = bsr_norm(ctx, x, b.ff_norm);
-    h               = ggml_gelu_erf(ctx, ggml_add(ctx, ggml_mul_mat(ctx, b.ff_up, h), b.ff_up_b));
-    h               = ggml_add(ctx, ggml_mul_mat(ctx, b.ff_down, h), b.ff_down_b);
-    return ggml_reshape_3d(ctx, ggml_add(ctx, x, h), c.dim, S, B);
+    h               = ggml_gelu_erf(ctx, ggml_add(ctx, bsr_mul(ctx, b.ff_up, h), b.ff_up_b));
+    h               = ggml_add(ctx, bsr_mul(ctx, b.ff_down, h), b.ff_down_b);
+    return ggml_reshape_3d(ctx, ggml_add_inplace(ctx, x, h), c.dim, S, B);
 }
 
 // runs the network on one chunk: spec frames x n_feat in, m->raw gets the masks, before_read runs once the gpu is done and raw is about to change
@@ -594,7 +603,8 @@ static bool bsr_separate_stems(BSRModel * m, const float * mix, int L, int overl
     int               CH = c.channels, NS = (int) c.stems.size();
     int               C  = bsr_chunk_len(m);
     int               N  = overlap > 0 ? overlap : c.num_overlap;
-    int               step = (std::max)(1, C / N), fade = C / 10, border = C - step;
+    // 1 shares a quarter of each chunk, a third less work than 2 and it measures the same
+    int               step = N > 1 ? C / N : C - C / 4, fade = C / 10, border = C - step;
 
     bool               padded = L > 2 * border && border > 0;
     int                Lp     = padded ? L + 2 * border : L;

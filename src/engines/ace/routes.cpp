@@ -2006,10 +2006,9 @@ static void separate_worker(std::shared_ptr<Job>   job,
                 emit();
             };
         }
-        // the uvr models need their chunks to overlap
         bool ok = fission ? sf_separate_stems(sf, x, n, overlap, st.passes, want, out, sep_cancelled, job.get(), label, ready) :
                   vr      ? vr_separate(net, x, n, out, sep_cancelled, job.get(), label, ready) :
-                            bsr_separate_stems(bs, x, n, overlap == 1 ? 2 : overlap, out, sep_cancelled, job.get(), label, ready);
+                            bsr_separate_stems(bs, x, n, overlap, out, sep_cancelled, job.get(), label, ready);
         free(rs);
         if (!ok) {
             return fail("separation failed");
