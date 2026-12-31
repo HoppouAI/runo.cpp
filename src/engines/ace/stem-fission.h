@@ -4,6 +4,7 @@
 #include "bs-roformer.h"
 
 #include <array>
+#include <atomic>
 
 #define SF_RATE     44100
 #define SF_CHUNK    (8 * SF_RATE)
@@ -43,6 +44,8 @@ struct SFEncBlock {
 struct SFBlock {
     ggml_tensor *an, *gain, *bias, *cn1, *cn2, *fn, *norm;
     SFLin        qkv, gate, out, cp1, dw, cp2, up, down;
+    // all but the bias and the conv in one int8 buffer, on cards that run the whole block as one op
+    ggml_tensor * pack;
 };
 
 struct SFSpectral {
@@ -83,7 +86,7 @@ struct SFModel {
 
     ggml_context *        state_ctx;
     ggml_backend_buffer_t state_buf;
-    ggml_tensor *         x;
+    ggml_tensor *         x, *turn;
 
     BSRHostBuf raw[4], up;
 
@@ -161,6 +164,42 @@ static size_t sf_weight_bytes(const SFModel * m) {
 
 #define SF_MAX_NODES 32768
 
+// whether the card takes a separator block as one int8 op
+static bool sf_can_pack(const SFModel * m) {
+    const SFConfig & c   = m->cfg;
+    const char *     env = getenv("RUNO_STEM_INT8");
+    if ((env && !strcmp(env, "0")) || c.dim % 128 || c.dim > 512 || c.heads % 2) {
+        return false;
+    }
+    ggml_context * ctx  = ggml_init({ 8 * ggml_tensor_overhead(), NULL, true });
+    ggml_tensor *  x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.dim, 1);
+    ggml_tensor *  pack = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t) ggml_axial_pack(NULL, c.dim, c.heads, NULL));
+    ggml_tensor *  turn = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2, SF_HEAD / 2, 1);
+    bool ok = ggml_backend_supports_op(m->backend, ggml_axial_block(ctx, x, pack, turn, NULL, c.heads, 1, 1, 1, 1, GGML_AXIAL_ATTN | GGML_AXIAL_FF));
+    ggml_free(ctx);
+    return ok;
+}
+
+static void sf_pack(const SFModel * m, const GGUFModel & gf, const std::string & d, void * dst) {
+    std::vector<std::vector<float>> keep;
+    auto get = [&](const char * name) -> const float * {
+        const ggml_tensor * t = ggml_get_tensor(gf.meta, (d + name).c_str());
+        if (!t) {
+            return nullptr;
+        }
+        const void * p = gf_get_data(gf, (d + name).c_str());
+        if (t->type == GGML_TYPE_F32) {
+            return (const float *) p;
+        }
+        keep.emplace_back(ggml_nelements(t));
+        ggml_get_type_traits(t->type)->to_float(p, keep.back().data(), ggml_nelements(t));
+        return keep.back().data();
+    };
+    const ggml_axial_weights w = { get("an"), get("gate"), get("gate_b"), get("gain"), get("qkv"),  get("out"),
+                                   get("fn"), get("up"),   get("up_b"),   get("down"), get("down_b"), get("norm") };
+    ggml_axial_pack(&w, m->cfg.dim, m->cfg.heads, dst);
+}
+
 static bool sf_load(SFModel * m, const char * path) {
     *m = {};
     GGUFModel gf;
@@ -202,6 +241,8 @@ static bool sf_load(SFModel * m, const char * path) {
             scales++;
         }
     }
+    const bool                                  packed = sf_can_pack(m);
+    std::vector<std::pair<std::string, void *>> packs;
     for (int n = 0; n < n_seps; n++) {
         SFSeparator s = {};
         std::string p = "sep." + std::to_string(n) + ".";
@@ -218,9 +259,30 @@ static bool sf_load(SFModel * m, const char * path) {
         for (int i = 0; i < c.depth; i++) {
             for (int axis = 0; axis < 2; axis++) {
                 std::string d = p + std::to_string(i) + (axis ? ".b." : ".t.");
-                SFBlock     b = { f32(d + "an"), f32(d + "gain"), big(d + "bias"), f32(d + "cn1"), f32(d + "cn2"), f32(d + "fn"),
-                                  f32(d + "norm"), lin(d + "qkv"), lin(d + "gate"), lin(d + "out"), lin(d + "cp1"), lin(d + "dw"),
-                                  lin(d + "cp2"), lin(d + "up"), lin(d + "down") };
+                SFBlock     b = {};
+                b.bias        = big(d + "bias");
+                b.cn1         = f32(d + "cn1");
+                b.cn2         = f32(d + "cn2");
+                b.cp1         = lin(d + "cp1");
+                b.dw          = lin(d + "dw");
+                b.cp2         = lin(d + "cp2");
+                if (packed) {
+                    const size_t bytes = ggml_axial_pack(NULL, c.dim, c.heads, NULL);
+                    b.pack             = ggml_new_tensor_1d(m->wctx.ctx, GGML_TYPE_I8, (int64_t) bytes);
+                    m->wctx.staging.emplace_back(new float[bytes / sizeof(float)]);
+                    m->wctx.pending.push_back({ b.pack, m->wctx.staging.back().get(), bytes, 0 });
+                    packs.push_back({ d, m->wctx.staging.back().get() });
+                } else {
+                    b.an   = f32(d + "an");
+                    b.gain = f32(d + "gain");
+                    b.fn   = f32(d + "fn");
+                    b.norm = f32(d + "norm");
+                    b.qkv  = lin(d + "qkv");
+                    b.gate = lin(d + "gate");
+                    b.out  = lin(d + "out");
+                    b.up   = lin(d + "up");
+                    b.down = lin(d + "down");
+                }
                 (axis ? s.band : s.time).push_back(b);
             }
         }
@@ -233,6 +295,20 @@ static bool sf_load(SFModel * m, const char * path) {
             s.scale.push_back({ f32(d + "norm"), lin(d + "dw"), lin(d + "proj"), lin(p + "up." + std::to_string(i) + ".proj") });
         }
         m->seps.push_back(s);
+    }
+    if (!packs.empty()) {
+        std::atomic<size_t>      next{ 0 };
+        std::vector<std::thread> th;
+        for (int i = (std::max)(1, (std::min)((int) std::thread::hardware_concurrency(), 16)); i > 0; i--) {
+            th.emplace_back([&] {
+                for (size_t k; (k = next++) < packs.size();) {
+                    sf_pack(m, gf, packs[k].first, packs[k].second);
+                }
+            });
+        }
+        for (auto & t : th) {
+            t.join();
+        }
     }
     int per_sep = m->seps[0].n_stems;
     m->outputs  = c.passes ? per_sep + 1 : per_sep;
@@ -263,6 +339,7 @@ static bool sf_load(SFModel * m, const char * path) {
 
     m->state_ctx = ggml_init({ ggml_tensor_overhead() * (size_t) (n_seps * (c.depth + 1) + 4), NULL, true });
     m->x         = ggml_new_tensor_3d(m->state_ctx, GGML_TYPE_F32, c.dim, c.bands, SF_FRAMES);
+    m->turn      = ggml_new_tensor_3d(m->state_ctx, GGML_TYPE_F32, 2, SF_HEAD / 2, (std::max)(c.bands, SF_FRAMES));
     for (auto & s : m->seps) {
         for (int i = 0; i <= c.depth; i++) {
             int stride = i ? c.strides[i - 1] : 1;
@@ -274,6 +351,13 @@ static bool sf_load(SFModel * m, const char * path) {
         fprintf(stderr, "[SF] FATAL: not enough memory for the working buffers\n");
         return false;
     }
+    std::vector<float> turn(ggml_nelements(m->turn));
+    for (size_t i = 0; i < turn.size() / 2; i++) {
+        const double a  = (double) (i / (SF_HEAD / 2)) * pow(10000.0, -(double) (i % (SF_HEAD / 2)) / (SF_HEAD / 2));
+        turn[2 * i]     = (float) cos(a);
+        turn[2 * i + 1] = (float) sin(a);
+    }
+    ggml_backend_tensor_set(m->turn, turn.data(), 0, ggml_nbytes(m->turn));
 
     auto hann = [](int n) {
         std::vector<float> w(n);
@@ -636,10 +720,29 @@ static bool sf_run_encoder(SFModel * m, const std::vector<float> & patches, int 
 }
 
 // one time or band block over S * B rows, x is updated in place
-static ggml_tensor * sf_block(SFGraph & g, const SFConfig & c, const SFBlock & b, ggml_tensor * x, ggml_tensor * pos, int S, int B) {
+static ggml_tensor * sf_block(SFGraph & g, const SFConfig & c, const SFBlock & b, ggml_tensor * x, ggml_tensor * pos, ggml_tensor * turn, int S, int B) {
     ggml_context * ctx = g.ctx;
     const int      D = SF_HEAD, H = c.heads, inner = D * H;
     const int64_t  N = (int64_t) S * B;
+
+    auto conv = [&](ggml_tensor * x) {
+        ggml_tensor * h = g.lin(b.cp1, g.rms(x, b.cn1, 1e-24f));
+        ggml_tensor * l = ggml_view_2d(ctx, h, c.dim, N, h->nb[1], 0);
+        ggml_tensor * r = ggml_view_2d(ctx, h, c.dim, N, h->nb[1], (size_t) c.dim * h->nb[0]);
+        h               = ggml_mul(ctx, ggml_cont(ctx, l), ggml_sigmoid(ctx, ggml_cont(ctx, r)));
+        h               = g.depthwise(b.dw, ggml_reshape_3d(ctx, h, c.dim, S, B));
+        h               = ggml_silu(ctx, g.rms(ggml_reshape_2d(ctx, h, c.dim, N), b.cn2, 1e-24f));
+        return ggml_add_inplace(ctx, x, g.lin(b.cp2, h));
+    };
+    if (b.pack) {
+        auto op = [&](int parts) { return ggml_axial_block(ctx, x, b.pack, turn, b.bias, H, S, B, 1, S, parts); };
+        if (!b.cp1.w) {
+            return op(GGML_AXIAL_ATTN | GGML_AXIAL_FF);
+        }
+        x = op(GGML_AXIAL_ATTN);
+        x = conv(x);
+        return op(GGML_AXIAL_FF);
+    }
 
     ggml_tensor * xn = g.rms(x, b.an, 1e-24f);
     ggml_tensor * w  = b.qkv.w;
@@ -669,13 +772,7 @@ static ggml_tensor * sf_block(SFGraph & g, const SFConfig & c, const SFBlock & b
     x                  = ggml_add_inplace(ctx, x, g.lin(b.out, ggml_reshape_2d(ctx, a, inner, N)));
 
     if (b.cp1.w) {
-        ggml_tensor * h = g.lin(b.cp1, g.rms(x, b.cn1, 1e-24f));
-        ggml_tensor * l = ggml_view_2d(ctx, h, c.dim, N, h->nb[1], 0);
-        ggml_tensor * r = ggml_view_2d(ctx, h, c.dim, N, h->nb[1], (size_t) c.dim * h->nb[0]);
-        h               = ggml_mul(ctx, ggml_cont(ctx, l), ggml_sigmoid(ctx, ggml_cont(ctx, r)));
-        h               = g.depthwise(b.dw, ggml_reshape_3d(ctx, h, c.dim, S, B));
-        h               = ggml_silu(ctx, g.rms(ggml_reshape_2d(ctx, h, c.dim, N), b.cn2, 1e-24f));
-        x               = ggml_add_inplace(ctx, x, g.lin(b.cp2, h));
+        x = conv(x);
     }
     ggml_tensor * h = ggml_gelu_erf(ctx, g.lin(b.up, g.rms(x, b.fn, 1e-24f)));
     x               = ggml_add_inplace(ctx, x, g.lin(b.down, h));
@@ -787,17 +884,24 @@ static bool sf_run_separator(SFModel * m, const SFSeparator & s, const float * s
         stride          = c.strides[i];
         const int Ts    = (int) x->ne[2];
         const int bstep = (std::max)(1, (std::min)(B, SF_SLAB_ROWS / Ts)), tstep = (std::max)(1, (std::min)(Ts, SF_SLAB_ROWS / B));
+        if (s.time[i].pack && !s.time[i].cp1.w) {
+            // reads and writes the rows where they are, no turning around
+            g.add(ggml_axial_block(ctx, x, s.time[i].pack, m->turn, s.time[i].bias, c.heads, Ts, B, B, 1, GGML_AXIAL_ATTN | GGML_AXIAL_FF));
+            g.add(ggml_axial_block(ctx, x, s.band[i].pack, m->turn, s.band[i].bias, c.heads, B, Ts, 1, B, GGML_AXIAL_ATTN | GGML_AXIAL_FF));
+            condition(x, i + 1);
+            continue;
+        }
         for (int b0 = 0; b0 < B; b0 += bstep) {
             const int     n  = (std::min)(bstep, B - b0);
             ggml_tensor * xs = ggml_view_3d(ctx, x, dim, n, Ts, x->nb[1], x->nb[2], (size_t) b0 * x->nb[1]);
             ggml_tensor * y  = ggml_cont(ctx, ggml_permute(ctx, xs, 0, 2, 1, 3));
-            y                = sf_block(g, c, s.time[i], ggml_reshape_2d(ctx, y, dim, (int64_t) Ts * n), pos_n(Ts), Ts, n);
+            y                = sf_block(g, c, s.time[i], ggml_reshape_2d(ctx, y, dim, (int64_t) Ts * n), pos_n(Ts), m->turn, Ts, n);
             g.add(ggml_cpy(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, y, dim, Ts, n), 0, 2, 1, 3), xs));
         }
         for (int t0 = 0; t0 < Ts; t0 += tstep) {
             const int     n  = (std::min)(tstep, Ts - t0);
             ggml_tensor * xs = ggml_view_2d(ctx, x, dim, (int64_t) B * n, x->nb[1], (size_t) t0 * x->nb[2]);
-            g.add(sf_block(g, c, s.band[i], xs, pos_n(B), B, n));
+            g.add(sf_block(g, c, s.band[i], xs, pos_n(B), m->turn, B, n));
         }
         condition(x, i + 1);
     }
@@ -821,11 +925,14 @@ static bool sf_run_separator(SFModel * m, const SFSeparator & s, const float * s
         return false;
     }
     ggml_backend_tensor_set(in, spec, 0, ggml_nbytes(in));
-    std::vector<int32_t> p(pos->ne[0]);
-    for (size_t i = 0; i < p.size(); i++) {
-        p[i] = (int32_t) i;
+    // nothing reads it when the blocks run as one op
+    if (pos->buffer) {
+        std::vector<int32_t> p(pos->ne[0]);
+        for (size_t i = 0; i < p.size(); i++) {
+            p[i] = (int32_t) i;
+        }
+        ggml_backend_tensor_set(pos, p.data(), 0, p.size() * sizeof(int32_t));
     }
-    ggml_backend_tensor_set(pos, p.data(), 0, p.size() * sizeof(int32_t));
     bool    ok  = ggml_backend_sched_graph_compute(m->sched, g.gf) == GGML_STATUS_SUCCESS;
     float * dst = raw.get(m->backend, (size_t) T * F * m->masks);
     for (const SFMaskSlab & k : slabs) {

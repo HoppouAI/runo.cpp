@@ -1845,6 +1845,7 @@ struct SepStep {
     std::vector<std::pair<std::string, std::string>> keep;
     int                                              passes = 0;
     bool                                             mono   = false;  // the model hears both sides mixed to the center
+    int                                              overlap = 0;     // instead of the one for the whole chain
 };
 
 struct SepOutput {
@@ -2041,9 +2042,10 @@ static void separate_worker(std::shared_ptr<Job>   job,
                 emit();
             };
         }
-        bool ok = fission ? sf_separate_stems(sf, x, n, overlap, st.passes, want, out, sep_cancelled, job.get(), label, ready) :
+        const int ov = st.overlap ? st.overlap : overlap;
+        bool ok = fission ? sf_separate_stems(sf, x, n, ov, st.passes, want, out, sep_cancelled, job.get(), label, ready) :
                   vr      ? vr_separate(net, x, n, out, sep_cancelled, job.get(), label, ready) :
-                            bsr_separate_stems(bs, x, n, overlap, out, sep_cancelled, job.get(), label, ready);
+                            bsr_separate_stems(bs, x, n, ov, out, sep_cancelled, job.get(), label, ready);
         free(rs);
         if (!ok) {
             return fail("separation failed");
@@ -2193,7 +2195,8 @@ static void handle_separate(const httplib::Request & req, httplib::Response & re
     yyjson_val * v;
     yyjson_arr_foreach(yyjson_obj_get(root, "steps"), idx, max, v) {
         SepStep st{ str(v, "model", ""), str(v, "input", "mix"), {}, (int) yyjson_get_int(yyjson_obj_get(v, "passes")),
-                    yyjson_get_bool(yyjson_obj_get(v, "mono")) };
+                    yyjson_get_bool(yyjson_obj_get(v, "mono")),
+                    (std::max)(0, (std::min)((int) yyjson_get_int(yyjson_obj_get(v, "overlap")), 16)) };
         if (!registry_find(reg.sep, st.model.c_str())) {
             err = "unknown separation model: " + st.model;
         } else if (!known.count(st.input)) {

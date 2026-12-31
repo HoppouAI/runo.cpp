@@ -410,6 +410,7 @@ extern "C" {
         GGML_OP_GATED_LINEAR_ATTN,
         GGML_OP_GRU,
         GGML_OP_LANE_CONV,
+        GGML_OP_AXIAL_BLOCK,
         GGML_OP_RWKV_WKV7,
         GGML_OP_SOLVE_TRI,
         GGML_OP_GATED_DELTA_NET,
@@ -2409,6 +2410,33 @@ extern "C" {
             struct ggml_tensor  * b,
             int                   dilation,
             const int           * offsets);
+
+    // plain float weights of one axial block, gain may be null
+    struct ggml_axial_weights {
+        const float * an, * gate_w, * gate_b, * gain, * qkv, * out, * fn, * up, * up_b, * down, * down_b, * norm;
+    };
+
+    enum ggml_axial_part {
+        GGML_AXIAL_ATTN = 1,
+        GGML_AXIAL_FF   = 2,
+    };
+
+    // everything a block reads in one buffer, the feed forward as int8, gives its size, a null dst only asks for that
+    GGML_API size_t ggml_axial_pack(const struct ggml_axial_weights * w, int64_t dim, int64_t heads, void * dst);
+
+    // a rotary transformer block over n sequences of S rows of x, in place, row s of sequence i is x[s*step + i*seq], turn [2, 32, S] has the cos and sin, bias [S, S, heads] may be null
+    GGML_API struct ggml_tensor * ggml_axial_block(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * pack,
+            struct ggml_tensor  * turn,
+            struct ggml_tensor  * bias,
+            int                   heads,
+            int                   S,
+            int                   n,
+            int                   step,
+            int                   seq,
+            int                   parts);
 
     GGML_API struct ggml_tensor * ggml_gated_linear_attn(
             struct ggml_context * ctx,

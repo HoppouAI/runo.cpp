@@ -1,5 +1,6 @@
 // flash attention for heads of 32 and smaller with a mask, one warp per query, only reads the keys its mask lets through
 #include "fattn-band.cuh"
+#include "axial-kernels.cuh"
 
 static constexpr int BAND_WARPS   = 4;
 static constexpr int BAND_QUERIES = 8;
@@ -11,11 +12,11 @@ static __global__ void __launch_bounds__(BAND_WARPS * 32) flash_attn_band_kernel
         float * __restrict__ dst, const int n_q, const int n_kv, const int n_head,
         const int64_t q1, const int64_t q2, const int64_t q3, const int64_t k1, const int64_t k2, const int64_t k3,
         const int64_t v1, const int64_t v2, const int64_t v3, const int64_t m1, const int64_t m2, const int m_head, const float scale) {
-    extern __shared__ float smem[];
+    extern __shared__ __align__(16) char smem[];
     const int    warp = threadIdx.x / 32, lane = threadIdx.x % 32, ih = blockIdx.y, is = blockIdx.z;
     const char * kp   = K + is * k3 + ih * k2;
     const char * vp   = V + is * v3 + ih * v2;
-    float *      w    = smem + warp * n_kv;
+    float *      w    = (float *) smem + warp * n_kv;
 
     // starting a block costs about as much as a short query, so each warp does a few
     const int per_block = BAND_WARPS * BAND_QUERIES, end = min(n_q, (int) (blockIdx.x + 1) * per_block);
@@ -127,6 +128,25 @@ void ggml_cuda_flash_attn_ext_band(ggml_backend_cuda_context & ctx, ggml_tensor 
     const dim3 grid((n_q + per_block - 1) / per_block, H, q->ne[3]), block(BAND_WARPS * 32, 1, 1);
     const size_t smem   = (size_t) BAND_WARPS * n_kv * sizeof(float);
     cudaStream_t stream = ctx.stream();
+    // graphs that asked for the half precision path get the tensor core version
+    if (ctx.narrow_on && ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_AMPERE && q->ne[0] >= 16) {
+        const dim3 groups((n_q + 31) / 32, H, q->ne[3]);
+        const int  m_head = (int) m->ne[2];
+        ggml_cuda_pool_alloc<int2> range(ctx.pool(), (size_t) groups.x * m_head);
+        ax_window_range<<<dim3(groups.x, m_head), 32, 32 * sizeof(int2), stream>>>((const char *) m->data, range.get(), n_q, n_kv, m->nb[1], m->nb[2]);
+        auto run_window = [&](auto kernel) {
+            kernel<<<groups, 64, 16384, stream>>>((const char *) q->data, (const char *) k->data, (const char *) v->data, (const char *) m->data, range.get(),
+                (float *) dst->data, n_q, n_kv, H, q->nb[1], q->nb[2], q->nb[3], k->nb[1], k->nb[2], k->nb[3], v->nb[1], v->nb[2], v->nb[3],
+                m->nb[1], m->nb[2], m_head, scale);
+        };
+        switch (q->ne[0]) {
+            case 16: run_window(ax_window_kernel<16>); break;
+            case 24: run_window(ax_window_kernel<24>); break;
+            default: run_window(ax_window_kernel<32>); break;
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     auto run = [&](auto kernel) {
         kernel<<<grid, block, smem, stream>>>((const char *) q->data, (const char *) k->data, (const char *) v->data, (const char *) m->data,
             (float *) dst->data, n_q, n_kv, H, q->nb[1], q->nb[2], q->nb[3], k->nb[1], k->nb[2], k->nb[3], v->nb[1], v->nb[2], v->nb[3],

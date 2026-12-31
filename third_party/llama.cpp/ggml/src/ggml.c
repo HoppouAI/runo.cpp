@@ -4,6 +4,7 @@
 #include "ggml-version.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
+#include "ggml-axial.h"
 #include "ggml-threading.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
@@ -1093,6 +1094,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GATED_LINEAR_ATTN",
     "GRU",
     "LANE_CONV",
+    "AXIAL_BLOCK",
     "RWKV_WKV7",
     "SOLVE_TRI",
     "GATED_DELTA_NET",
@@ -1122,7 +1124,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1212,6 +1214,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "gated_linear_attn(k, v, q, gate, s)",
     "gru(x, r, b)",
     "lane_conv(x, k, taps, b)",
+    "axial_block(x, pack, turn, bias)",
     "rwkv_wkv7(r, w, k, v, a, b, s)",
     "A X = B, A triangular, solve X",
     "gated_delta_net(q, k, v, g, beta, s)",
@@ -1241,7 +1244,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5968,6 +5971,128 @@ struct ggml_tensor * ggml_lane_conv(
     result->src[1] = k;
     result->src[2] = taps;
     result->src[3] = b;
+
+    return result;
+}
+
+// ggml_axial_block
+
+struct ggml_axial_layout ggml_axial_layout_of(int64_t dim, int64_t heads) {
+    const size_t D = dim, H = heads, inner = 64*H, f = sizeof(float);
+    struct ggml_axial_layout l;
+    size_t at = 0;
+#define GGML_AXIAL_PUT(name, bytes) l.name = at; at = GGML_PAD(at + (bytes), 256)
+    GGML_AXIAL_PUT(an,     D*f);
+    GGML_AXIAL_PUT(gate_w, D*H*f);
+    GGML_AXIAL_PUT(gate_b, H*f);
+    GGML_AXIAL_PUT(gain,   H*f);
+    GGML_AXIAL_PUT(qkv,    D*3*inner*sizeof(ggml_fp16_t));
+    GGML_AXIAL_PUT(out,    inner*D*sizeof(ggml_fp16_t));
+    GGML_AXIAL_PUT(fn,     D*f);
+    GGML_AXIAL_PUT(up,     D*4*D);
+    GGML_AXIAL_PUT(up_s,   4*D*f);
+    GGML_AXIAL_PUT(up_b,   4*D*f);
+    GGML_AXIAL_PUT(down,   4*D*D);
+    GGML_AXIAL_PUT(down_s, D*f);
+    GGML_AXIAL_PUT(down_b, D*f);
+    GGML_AXIAL_PUT(norm,   D*f);
+#undef GGML_AXIAL_PUT
+    l.size = at;
+    return l;
+}
+
+// rows of w to int8 with a scale each, turned by a hadamard of 128 first if asked
+static void ggml_axial_rows(const float * w, int64_t k, int64_t rows, bool turn, int8_t * q, float * scale) {
+    float * r = malloc(k*sizeof(float));
+    GGML_ASSERT(r);
+    for (int64_t i = 0; i < rows; i++) {
+        memcpy(r, w + i*k, k*sizeof(float));
+        for (int64_t g = 0; turn && g < k; g += 128) {
+            for (int s = 1; s < 128; s *= 2) {
+                for (int j = 0; j < 128; j++) {
+                    if (!(j & s)) {
+                        const float a = r[g + j], b = r[g + j + s];
+                        r[g + j]     = a + b;
+                        r[g + j + s] = a - b;
+                    }
+                }
+            }
+        }
+        float top = 0.0f;
+        for (int64_t j = 0; j < k; j++) {
+            top = MAX(top, fabsf(r[j]));
+        }
+        const float f = top > 0.0f ? 127.0f/top : 0.0f;
+        for (int64_t j = 0; j < k; j++) {
+            q[i*k + j] = (int8_t) lrintf(r[j]*f);
+        }
+        // the input is turned the same way and neither is normalized, 128 makes up for both
+        scale[i] = top/127.0f/(turn ? 128.0f : 1.0f);
+    }
+    free(r);
+}
+
+size_t ggml_axial_pack(const struct ggml_axial_weights * w, int64_t dim, int64_t heads, void * dst) {
+    const struct ggml_axial_layout l = ggml_axial_layout_of(dim, heads);
+    if (!dst) {
+        return l.size;
+    }
+    const int64_t inner = 64*heads, wide = 4*dim;
+    char *        p = dst;
+    memset(p, 0, l.size);
+    memcpy(p + l.an,     w->an,     dim*sizeof(float));
+    memcpy(p + l.gate_w, w->gate_w, dim*heads*sizeof(float));
+    memcpy(p + l.gate_b, w->gate_b, heads*sizeof(float));
+    memcpy(p + l.fn,     w->fn,     dim*sizeof(float));
+    memcpy(p + l.up_b,   w->up_b,   wide*sizeof(float));
+    memcpy(p + l.norm,   w->norm,   dim*sizeof(float));
+    if (w->gain) {
+        memcpy(p + l.gain, w->gain, heads*sizeof(float));
+    }
+    ggml_fp32_to_fp16_row(w->out, (ggml_fp16_t *) (p + l.out), inner*dim);
+    ggml_fp32_to_fp16_row(w->qkv, (ggml_fp16_t *) (p + l.qkv), dim*3*inner);
+    ggml_axial_rows(w->up,   dim,  wide,    true,  (int8_t *) (p + l.up),   (float *) (p + l.up_s));
+    ggml_axial_rows(w->down, wide, dim,     false, (int8_t *) (p + l.down), (float *) (p + l.down_s));
+    for (int64_t i = 0; i < dim; i++) {
+        int64_t sum = 0;
+        for (int64_t j = 0; j < wide; j++) {
+            sum += ((const int8_t *) (p + l.down))[i*wide + j];
+        }
+        ((float *) (p + l.down_b))[i] = w->down_b[i] - GGML_AXIAL_ZERO*sum*((const float *) (p + l.down_s))[i];
+    }
+    return l.size;
+}
+
+struct ggml_tensor * ggml_axial_block(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * pack,
+        struct ggml_tensor  * turn,
+        struct ggml_tensor  * bias,
+        int                   heads,
+        int                   S,
+        int                   n,
+        int                   step,
+        int                   seq,
+        int                   parts) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->nb[1] == x->ne[0]*sizeof(float));
+    GGML_ASSERT(x->ne[0] % 128 == 0 && x->ne[0] <= 512 && heads % 2 == 0);
+    GGML_ASSERT(pack->type == GGML_TYPE_I8 && ggml_nelements(pack) == (int64_t) ggml_axial_layout_of(x->ne[0], heads).size);
+    GGML_ASSERT(turn->type == GGML_TYPE_F32 && ggml_is_contiguous(turn) && turn->ne[0]*turn->ne[1] == 64 && turn->ne[2] >= S);
+    GGML_ASSERT(!bias || (bias->type == GGML_TYPE_F16 && ggml_is_contiguous(bias) && bias->ne[0] == S && bias->ne[1] == S && bias->ne[2] == heads));
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, x);
+
+    const int params[] = { heads, S, n, step, seq, parts };
+    for (int i = 0; i < 6; i++) {
+        ggml_set_op_params_i32(result, i, params[i]);
+    }
+
+    result->op     = GGML_OP_AXIAL_BLOCK;
+    result->src[0] = x;
+    result->src[1] = pack;
+    result->src[2] = turn;
+    result->src[3] = bias;
 
     return result;
 }
