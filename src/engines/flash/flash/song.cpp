@@ -688,6 +688,13 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
     std::vector<int> negative = enc(chat_null);
     std::vector<int> deaf = enc(chat_deaf);
     std::vector<int> blind = enc(chat_blind);
+    const std::vector<int> chat_ids = prefix, null_ids = negative, deaf_ids = deaf, blind_ids = blind;
+    // everything before the plan is the same for every song of a batch and for a retry
+    auto opening = [](const std::vector<int> & chat, const std::vector<int> & now) {
+        size_t n = 0;
+        while (n < chat.size() && n < now.size() && chat[n] == now[n]) n++;
+        return n ? n - 1 : n;
+    };
     std::vector<int> music;
     std::string plan, score;
     if (req.plan.find("</think>") != std::string::npos) ids = enc(req.plan);
@@ -931,6 +938,7 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
         }
         r.draft = stage == "music" ? req.draft_music : req.draft_text;
         r.guide_within = req.guidance_within;
+        r.opening      = opening(chat_ids, prefix);
         std::vector<Lane> lanes;
         double            live_style = req.guidance, live_heard = req.reference_guidance;
         // in the plan only the caption is guided, tempo, key and length stay the model's own call
@@ -962,9 +970,9 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
         if (plan_live) plan_scales();
         if (abc_live) abc_scales();
         const bool live = plan_live || abc_live;
-        if (guides(stage)) lanes.push_back({ cat(negative, ids), req.guidance, live ? &live_style : nullptr });
-        if (heard && req.reference_stages.find(stage) != std::string::npos) lanes.push_back({ cat(deaf, ids), req.reference_guidance, live ? &live_heard : nullptr });
-        if (remixed && req.prior_stages.find(stage) != std::string::npos) lanes.push_back({ cat(blind, ids), req.prior_guidance, abc_live ? &live_prior : nullptr });
+        if (guides(stage)) lanes.push_back({ cat(negative, ids), req.guidance, live ? &live_style : nullptr, opening(null_ids, negative) });
+        if (heard && req.reference_stages.find(stage) != std::string::npos) lanes.push_back({ cat(deaf, ids), req.reference_guidance, live ? &live_heard : nullptr, opening(deaf_ids, deaf) });
+        if (remixed && req.prior_stages.find(stage) != std::string::npos) lanes.push_back({ cat(blind, ids), req.prior_guidance, abc_live ? &live_prior : nullptr, opening(blind_ids, blind) });
         if (!lanes.empty() && !req.draft_guided) r.draft = 0;
         r.stops = stops_;
         if (stage == "plan") r.stops.push_back(think_);

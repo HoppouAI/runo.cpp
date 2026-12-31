@@ -107,8 +107,24 @@ struct Slot {
     ReferenceHide                         hide;
     int                                   hide_width = 0;
     int32_t                               out_first = 0, out_count = 0;
+    bool                                  batched = false;  // counted in active
     Part                                  part;
 };
+
+constexpr int    MUSIC_TOKENS  = 32768;
+constexpr size_t OPENING_MIN   = 512;
+constexpr size_t OPENING_BYTES = (size_t) 1 << 30;
+
+// the fixed start of a prompt and the model's state right after it, held in system ram
+struct Opening {
+    std::vector<llama_token> ids;
+    std::vector<uint8_t>     state, draft, draft_extra;
+    bool                     ready = false;
+    uint64_t                 used  = 0;
+    size_t bytes() const { return state.size() + draft.size() + draft_extra.size(); }
+};
+
+using FeedFn = std::function<bool(size_t from, size_t to)>;
 
 }  // namespace
 
@@ -121,6 +137,7 @@ struct Lm::Impl {
     llama_context *          context = nullptr;
     const llama_vocab *      vocab   = nullptr;
     int                      n_vocab = 0, n_batch = 512;
+    int                      music_first = -1;
     int                      spare_lanes   = 0;
     common_speculative *     speculative   = nullptr;
     llama_context *          draft_context = nullptr;
@@ -146,25 +163,33 @@ struct Lm::Impl {
     std::condition_variable  batch_cv;
     std::vector<Part *>      waiting;
     int                      active = 0;  // slots inside a batched sample call
+    std::mutex               open_mu;
+    std::condition_variable  open_cv;
+    uint64_t                 open_clock = 0;
+    std::vector<std::shared_ptr<Opening>> openings;
 
+    size_t        open_lane(Slot & s, int lane, const std::vector<llama_token> & ids, size_t opening, bool drafted, const FeedFn & feed);
+    bool          load_opening(const Opening & o, int seq, bool drafted);
+    void          save_opening(Opening & o, int seq, bool drafted);
+    void          forget_openings();
     bool          run(Part & p);
     void          decode_parts(const std::vector<Part *> & parts);
     void          reset_slot(Slot & s);
     void          reset_all();
     void          aim_hide(Slot & s, int lane, const std::vector<llama_token> & ids);
-    const float * decode_prompt(Slot & s, const std::vector<llama_token> & ids);
+    const float * decode_prompt(Slot & s, const std::vector<llama_token> & ids, size_t opening = 0);
     void          distribution(const Recipe & r, const float * logits, const std::vector<llama_token> & stage, Distribution & out) const;
     void          guided_distribution(const Recipe & r, const float * plain, const float * mixed, const std::vector<llama_token> & stage, Distribution & out, std::vector<float> & scratch) const;
     void          set_output_range(Slot & s, const Recipe & r);
-    void          prepare_speculative(Slot & s, const std::vector<llama_token> & ids);
+    void          prepare_speculative(Slot & s, const std::vector<llama_token> & ids, size_t opening);
     void          markov_open(const std::string & path);
     void          markov_read(size_t offset, llama_token first, size_t count, float * out);
     void          markov_correct(float * logits, llama_token first, llama_token last, llama_token proposed, llama_token assumed);
     SampleResult  sample_plain(Slot & s, const Recipe & r, std::vector<llama_token> ids, const TokenFn & on_token, const CancelFn & cancelled);
-    const float * decode_lane(Slot & s, int lane, const std::vector<llama_token> & ids, std::vector<llama_token> & cache);
+    const float * decode_lane(Slot & s, int lane, const std::vector<llama_token> & ids, std::vector<llama_token> & cache, size_t opening);
     SampleResult  sample_guided(Slot & s, const Recipe & r, std::vector<llama_token> ids, const std::vector<Lane> & lanes, const TokenFn & on_token, const CancelFn & cancelled);
     SampleResult  sample_speculative(Slot & s, const Recipe & r, const std::vector<llama_token> & ids, const TokenFn & on_token, const CancelFn & cancelled);
-    bool          extend_lane(Slot & s, int lane, const std::vector<llama_token> & ids, std::vector<llama_token> & cache);
+    bool          extend_lane(Slot & s, int lane, const std::vector<llama_token> & ids, std::vector<llama_token> & cache, size_t opening);
     SampleResult  sample_speculative_guided(Slot & s, const Recipe & r, const std::vector<llama_token> & ids, const std::vector<Lane> & lanes, const TokenFn & on_token, const CancelFn & cancelled);
     std::string   piece(llama_token token) const;
     bool          load_weights(std::string * err);
@@ -298,7 +323,142 @@ void Lm::Impl::aim_hide(Slot & s, int lane, const std::vector<llama_token> & ids
     fprintf(stderr, "[LM] lane %d hides %d frames around the matching spot of the reference at %zu to %zu\n", s.base + lane, hide.frames, p0, p1);
 }
 
-const float * Lm::Impl::decode_prompt(Slot & s, const std::vector<llama_token> & ids) {
+void Lm::Impl::forget_openings() {
+    {
+        std::lock_guard<std::mutex> lock(open_mu);
+        openings.clear();
+    }
+    open_cv.notify_all();
+}
+
+bool Lm::Impl::load_opening(const Opening & o, int seq, bool drafted) {
+    std::lock_guard<std::mutex> hold(ctx_mu);
+    bool ok = llama_state_seq_set_data(context, o.state.data(), o.state.size(), seq) != 0;
+    if (ok && drafted) {
+        ok = llama_state_seq_set_data(draft_context, o.draft.data(), o.draft.size(), 0) != 0;
+        if (ok && !o.draft_extra.empty()) common_speculative_set_state(speculative, 0, o.draft_extra);
+    }
+    return ok;
+}
+
+void Lm::Impl::save_opening(Opening & o, int seq, bool drafted) {
+    std::lock_guard<std::mutex> hold(ctx_mu);
+    auto take = [](llama_context * from, int id, std::vector<uint8_t> & into) {
+        into.resize(llama_state_seq_get_size(from, id));
+        if (into.empty() || llama_state_seq_get_data(from, into.data(), into.size(), id) != into.size()) throw std::runtime_error("cannot copy the state out");
+    };
+    take(context, seq, o.state);
+    if (drafted) {
+        take(draft_context, 0, o.draft);
+        if (!common_speculative_get_state(speculative, 0, o.draft_extra)) o.draft_extra.clear();
+    }
+}
+
+// fills an empty lane with the prompt's opening and returns how many tokens went in, 0 leaves the reading to the caller
+size_t Lm::Impl::open_lane(Slot & s, int lane, const std::vector<llama_token> & ids, size_t opening, bool drafted, const FeedFn & feed) {
+    if (opening < OPENING_MIN || opening > ids.size()) return 0;
+    const int                      seq = s.base + lane;
+    const std::vector<llama_token> head(ids.begin(), ids.begin() + opening);
+    const auto                     started = std::chrono::steady_clock::now();
+    std::shared_ptr<Opening>       mine;
+    bool                           known = false;
+    {
+        std::unique_lock<std::mutex> lock(open_mu);
+        for (;;) {
+            auto at = std::find_if(openings.begin(), openings.end(), [&](const std::shared_ptr<Opening> & o) { return o->ids == head; });
+            if (at == openings.end()) break;
+            if (!(*at)->ready) {
+                // the song reading it should not wait for this one's steps
+                auto count = [&](int by) {
+                    if (!s.batched) return;
+                    std::lock_guard<std::mutex> batch(batch_mu);
+                    active += by;
+                    batch_cv.notify_all();
+                };
+                count(-1);
+                open_cv.wait(lock);
+                count(1);
+                continue;
+            }
+            if (drafted && (*at)->draft.empty()) {
+                openings.erase(at);
+                break;
+            }
+            mine  = *at;
+            known = true;
+            break;
+        }
+        if (!mine) {
+            mine      = std::make_shared<Opening>();
+            mine->ids = head;
+            openings.push_back(mine);
+        }
+        mine->used = ++open_clock;
+    }
+    auto drop = [&] {
+        {
+            std::lock_guard<std::mutex> lock(open_mu);
+            openings.erase(std::remove(openings.begin(), openings.end(), mine), openings.end());
+        }
+        open_cv.notify_all();
+    };
+    auto wipe = [&] {
+        std::lock_guard<std::mutex> hold(ctx_mu);
+        if (!llama_memory_seq_rm(llama_get_memory(context), seq, -1, -1)) throw std::runtime_error("the language model cannot reset one lane");
+        if (drafted) llama_memory_clear(llama_get_memory(draft_context), true);
+    };
+    if (known) {
+        if (load_opening(*mine, seq, drafted)) {
+            fprintf(stderr, "[LM] lane %d took a kept prompt of %zu tokens in %.2f s\n", seq, opening, seconds_since(started));
+            return opening;
+        }
+        fprintf(stderr, "[LM] lane %d could not load a kept prompt, reading it again\n", seq);
+        drop();
+        wipe();
+        return 0;
+    }
+    try {
+        if (!feed(0, opening)) {
+            drop();
+            wipe();
+            return 0;
+        }
+    } catch (...) {
+        drop();
+        throw;
+    }
+    const double read = seconds_since(started);
+    try {
+        save_opening(*mine, seq, drafted);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "[LM] a prompt of %zu tokens was not kept: %s\n", opening, e.what());
+        drop();
+        return opening;
+    }
+    size_t held = 0, count = 0;
+    {
+        std::lock_guard<std::mutex> lock(open_mu);
+        mine->ready = true;
+        for (;;) {
+            held  = 0;
+            count = 0;
+            auto oldest = openings.end();
+            for (auto at = openings.begin(); at != openings.end(); ++at) {
+                if (!(*at)->ready) continue;
+                held += (*at)->bytes();
+                count++;
+                if (*at != mine && (oldest == openings.end() || (*at)->used < (*oldest)->used)) oldest = at;
+            }
+            if (held <= OPENING_BYTES || oldest == openings.end()) break;
+            openings.erase(oldest);
+        }
+    }
+    open_cv.notify_all();
+    fprintf(stderr, "[LM] lane %d read a prompt of %zu tokens in %.2f s and kept it in %.2f s, %zu kept, %zu MB\n", seq, opening, read, seconds_since(started) - read, count, held >> 20);
+    return opening;
+}
+
+const float * Lm::Impl::decode_prompt(Slot & s, const std::vector<llama_token> & ids, size_t opening) {
     size_t shared = 0;
     if (s.exact) {
         while (shared < s.decoded.size() && shared < ids.size() && s.decoded[shared] == ids[shared]) shared++;
@@ -311,15 +471,22 @@ const float * Lm::Impl::decode_prompt(Slot & s, const std::vector<llama_token> &
     Part & p = s.part;
     p.first  = s.out_first;
     p.count  = s.out_count;
-    for (size_t start = shared; start < ids.size(); start += n_batch) {
-        const size_t count = std::min(ids.size() - start, (size_t) n_batch);
-        p.clear();
-        for (size_t i = 0; i < count; i++) p.add(ids[start + i], (llama_pos) (start + i), s.base, start + i + 1 == ids.size());
-        if (!run(p)) {
-            fprintf(stderr, "[LM] decode failed at token %zu\n", start);
-            s.exact = false;
-            return nullptr;
+    auto feed = [&](size_t from, size_t to) {
+        for (size_t start = from; start < to; start += n_batch) {
+            const size_t count = std::min(to - start, (size_t) n_batch);
+            p.clear();
+            for (size_t i = 0; i < count; i++) p.add(ids[start + i], (llama_pos) (start + i), s.base, start + i + 1 == ids.size());
+            if (!run(p)) {
+                fprintf(stderr, "[LM] decode failed at token %zu\n", start);
+                return false;
+            }
         }
+        return true;
+    };
+    if (shared == 0) shared = open_lane(s, 0, ids, std::min(opening, ids.size() - 1), false, feed);
+    if (!feed(shared, ids.size())) {
+        s.exact = false;
+        return nullptr;
     }
     s.decoded = ids;
     s.exact   = true;
@@ -419,7 +586,7 @@ SampleResult Lm::Impl::sample_plain(Slot & s, const Recipe & r, std::vector<llam
     bool                                   halted = false;
     set_output_range(s, r);
     aim_hide(s, 0, ids);
-    const float * logits = decode_prompt(s, ids);
+    const float * logits = decode_prompt(s, ids, r.opening);
     for (int produced = 0;; produced++) {
         if (!logits) {
             result.end = SampleEnd::Halted;
@@ -452,7 +619,7 @@ SampleResult Lm::Impl::sample_plain(Slot & s, const Recipe & r, std::vector<llam
     return result;
 }
 
-const float * Lm::Impl::decode_lane(Slot & s, int lane, const std::vector<llama_token> & ids, std::vector<llama_token> & cache) {
+const float * Lm::Impl::decode_lane(Slot & s, int lane, const std::vector<llama_token> & ids, std::vector<llama_token> & cache, size_t opening) {
     aim_hide(s, lane, ids);
     size_t shared = 0;
     while (shared < cache.size() && shared < ids.size() && cache[shared] == ids[shared]) shared++;
@@ -465,16 +632,23 @@ const float * Lm::Impl::decode_lane(Slot & s, int lane, const std::vector<llama_
     Part & p = s.part;
     p.first  = s.out_first;
     p.count  = s.out_count;
-    for (size_t start = shared; start < ids.size(); start += n_batch) {
-        const size_t count = std::min(ids.size() - start, (size_t) n_batch);
-        p.clear();
-        for (size_t i = 0; i < count; i++) p.add(ids[start + i], (llama_pos) (start + i), s.base + lane, start + i + 1 == ids.size());
-        if (!run(p)) {
-            fprintf(stderr, "[LM] lane %d decode failed at token %zu\n", s.base + lane, start);
-            cache.clear();
-            s.exact = false;
-            return nullptr;
+    auto feed = [&](size_t from, size_t to) {
+        for (size_t start = from; start < to; start += n_batch) {
+            const size_t count = std::min(to - start, (size_t) n_batch);
+            p.clear();
+            for (size_t i = 0; i < count; i++) p.add(ids[start + i], (llama_pos) (start + i), s.base + lane, start + i + 1 == ids.size());
+            if (!run(p)) {
+                fprintf(stderr, "[LM] lane %d decode failed at token %zu\n", s.base + lane, start);
+                return false;
+            }
         }
+        return true;
+    };
+    if (shared == 0) shared = open_lane(s, lane, ids, std::min(opening, ids.size() - 1), false, feed);
+    if (!feed(shared, ids.size())) {
+        cache.clear();
+        s.exact = false;
+        return nullptr;
     }
     cache = ids;
     return p.rows[0].data();
@@ -510,14 +684,14 @@ SampleResult Lm::Impl::sample_guided(Slot & s, const Recipe & r, std::vector<lla
         if (g == 0.0f) return;
         for (llama_token id = low; id <= high; id++) mixed[id] += g * (with[id] - without[id]);
     };
-    const float * with = decode_lane(s, 0, ids, s.decoded);
+    const float * with = decode_lane(s, 0, ids, s.decoded, r.opening);
     bool          ok   = with != nullptr;
     if (ok) {
         std::copy(with + low, with + high + 1, held.begin() + low);
         std::copy(with + low, with + high + 1, mixed.begin() + low);
         for (int lane = 0; lane < count && ok; lane++) {
             const std::vector<llama_token> neg(lanes[lane].ids.begin(), lanes[lane].ids.end());
-            const float *                  without = decode_lane(s, lane + 1, neg, s.decoded_neg[lane]);
+            const float *                  without = decode_lane(s, lane + 1, neg, s.decoded_neg[lane], lanes[lane].opening);
             ok                                     = without != nullptr;
             if (ok) push(lane, held.data(), without);
         }
@@ -572,7 +746,7 @@ SampleResult Lm::Impl::sample_guided(Slot & s, const Recipe & r, std::vector<lla
 }
 
 // only slot 0 drafts, the drafter context holds one sequence
-void Lm::Impl::prepare_speculative(Slot & s, const std::vector<llama_token> & ids) {
+void Lm::Impl::prepare_speculative(Slot & s, const std::vector<llama_token> & ids, size_t opening) {
     const std::vector<llama_token> prompt(ids.begin(), ids.end() - 1);
     const bool extends = !draft_stale && s.exact && s.decoded.size() <= prompt.size() && std::equal(s.decoded.begin(), s.decoded.end(), prompt.begin());
     if (!extends) {
@@ -580,15 +754,25 @@ void Lm::Impl::prepare_speculative(Slot & s, const std::vector<llama_token> & id
         llama_memory_clear(llama_get_memory(draft_context), true);
     }
     draft_stale = false;
+    auto feed = [&](size_t from, size_t to) {
+        std::lock_guard<std::mutex> hold(ctx_mu);
+        llama_set_output_range(context, s.out_first, s.out_count);
+        common_batch batch(context);
+        for (size_t start = from; start < to; start += n_batch) {
+            batch.clear();
+            for (size_t i = start; i < std::min(to, start + n_batch); i++) batch.add(prompt[i], (llama_pos) i, 0, false);
+            if (llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                fprintf(stderr, "[LM] decode failed at token %zu\n", start);
+                return false;
+            }
+            common_speculative_process(speculative, batch);
+        }
+        return true;
+    };
+    size_t have = s.decoded.size();
+    if (have == 0) have = open_lane(s, 0, prompt, std::min(opening, prompt.size()), true, feed);
+    if (!feed(have, prompt.size())) throw std::runtime_error("the language model could not read the prompt");
     std::lock_guard<std::mutex> hold(ctx_mu);
-    llama_set_output_range(context, s.out_first, s.out_count);
-    common_batch batch(context);
-    for (size_t start = s.decoded.size(); start < prompt.size(); start += n_batch) {
-        batch.clear();
-        for (size_t i = start; i < std::min(prompt.size(), start + n_batch); i++) batch.add(prompt[i], (llama_pos) i, 0, false);
-        llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-        common_speculative_process(speculative, batch);
-    }
     s.decoded = prompt;
     s.exact   = true;
     common_speculative_begin(speculative, 0, s.decoded);
@@ -645,7 +829,7 @@ SampleResult Lm::Impl::sample_speculative(Slot & s, const Recipe & r, const std:
 
     set_output_range(s, r);
     llama_set_output_range(draft_context, s.out_first, s.out_count);
-    prepare_speculative(s, ids);
+    prepare_speculative(s, ids, r.opening);
     llama_tokens              prompt  = s.decoded;
     llama_token               id_last = ids.back();
     int                       n_past  = (int) prompt.size();
@@ -754,25 +938,33 @@ SampleResult Lm::Impl::sample_speculative(Slot & s, const Recipe & r, const std:
     }
 }
 
-bool Lm::Impl::extend_lane(Slot & s, int lane, const std::vector<llama_token> & ids, std::vector<llama_token> & cache) {
+bool Lm::Impl::extend_lane(Slot & s, int lane, const std::vector<llama_token> & ids, std::vector<llama_token> & cache, size_t opening) {
     aim_hide(s, lane, ids);
-    std::lock_guard<std::mutex> hold(ctx_mu);
     size_t shared = 0;
     while (shared < cache.size() && shared < ids.size() && cache[shared] == ids[shared]) shared++;
     if (shared < cache.size()) {
+        std::lock_guard<std::mutex> hold(ctx_mu);
         if (!llama_memory_seq_rm(llama_get_memory(context), s.base + lane, -1, -1)) throw std::runtime_error("the language model cannot reset one lane");
         cache.clear();
         shared = 0;
     }
-    common_batch batch(context);
-    for (size_t start = shared; start < ids.size(); start += n_batch) {
-        batch.clear();
-        for (size_t i = start; i < std::min(ids.size(), start + n_batch); i++) batch.add(ids[i], (llama_pos) i, s.base + lane, false);
-        if (llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
-            fprintf(stderr, "[LM] lane %d decode failed at token %zu\n", s.base + lane, start);
-            cache.clear();
-            return false;
+    auto feed = [&](size_t from, size_t to) {
+        std::lock_guard<std::mutex> hold(ctx_mu);
+        common_batch                batch(context);
+        for (size_t start = from; start < to; start += n_batch) {
+            batch.clear();
+            for (size_t i = start; i < std::min(to, start + n_batch); i++) batch.add(ids[i], (llama_pos) i, s.base + lane, false);
+            if (llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                fprintf(stderr, "[LM] lane %d decode failed at token %zu\n", s.base + lane, start);
+                return false;
+            }
         }
+        return true;
+    };
+    if (shared == 0) shared = open_lane(s, lane, ids, std::min(opening, ids.size()), false, feed);
+    if (!feed(shared, ids.size())) {
+        cache.clear();
+        return false;
     }
     cache = ids;
     return true;
@@ -795,7 +987,7 @@ SampleResult Lm::Impl::sample_speculative_guided(Slot & s, const Recipe & r, con
 
     set_output_range(s, r);
     llama_set_output_range(draft_context, s.out_first, s.out_count);
-    prepare_speculative(s, ids);
+    prepare_speculative(s, ids, r.opening);
     llama_token low = 0, high = n_vocab - 1;
     if (r.allow_first >= 0) {
         low  = r.allow_first;
@@ -813,7 +1005,7 @@ SampleResult Lm::Impl::sample_speculative_guided(Slot & s, const Recipe & r, con
     std::vector<llama_token> neg_last(count);
     for (int lane = 0; lane < count; lane++) {
         const std::vector<llama_token> neg(lanes[lane].ids.begin(), lanes[lane].ids.end() - 1);
-        if (!extend_lane(s, lane + 1, neg, s.decoded_neg[lane])) {
+        if (!extend_lane(s, lane + 1, neg, s.decoded_neg[lane], lanes[lane].opening)) {
             s.exact = false;
             return finish(SampleEnd::Halted);
         }
@@ -977,6 +1169,8 @@ bool Lm::load(const LmOptions & opts, std::string * err) {
         }
         d->vocab   = llama_model_get_vocab(d->vocab_model);
         d->n_vocab = llama_vocab_n_tokens(d->vocab);
+        const int first = token_id("<|00000|>"), last = token_id("<|32767|>");
+        if (first >= 0 && last == first + MUSIC_TOKENS - 1) d->music_first = first;
     }
     // the weights load on first use or when the owner prewarms
     d->spare_lanes  = LANES_PER_SLOT - 1;
@@ -1040,6 +1234,7 @@ void Lm::unload() {
     if (d->markov.file) fclose(d->markov.file);
     d->markov = MarkovHead();
     d->reset_all();
+    d->forget_openings();
     fprintf(stderr, "[LM] unloaded\n");
 }
 
@@ -1180,14 +1375,48 @@ bool Lm::Impl::load_weights(std::string * err) {
     return true;
 }
 
-std::vector<int> Lm::tokenize(const std::string & text) const {
-    std::vector<llama_token> ids(text.size() + 8);
-    int count = llama_tokenize(d->vocab, text.data(), (int) text.size(), ids.data(), (int) ids.size(), false, true);
+static std::vector<int> tokenize_plain(const llama_vocab * vocab, const char * text, size_t size) {
+    std::vector<llama_token> ids(size + 8);
+    int count = llama_tokenize(vocab, text, (int) size, ids.data(), (int) ids.size(), false, true);
     if (count < 0) {
         ids.resize(-count);
-        count = llama_tokenize(d->vocab, text.data(), (int) text.size(), ids.data(), (int) ids.size(), false, true);
+        count = llama_tokenize(vocab, text, (int) size, ids.data(), (int) ids.size(), false, true);
     }
     return std::vector<int>(ids.begin(), ids.begin() + std::max(count, 0));
+}
+
+// llama looks for all 32768 music tokens in the whole text one by one, <|01234|> can be read straight off
+std::vector<int> Lm::tokenize(const std::string & text) const {
+    constexpr size_t SIZE = 9;
+    auto music = [&](size_t at) {
+        if (d->music_first < 0 || at + SIZE > text.size() || text.compare(at, 2, "<|") != 0 || text.compare(at + 7, 2, "|>") != 0) return -1;
+        int value = 0;
+        for (size_t i = at + 2; i < at + 7; i++) {
+            if (text[i] < '0' || text[i] > '9') return -1;
+            value = value * 10 + (text[i] - '0');
+        }
+        return value < MUSIC_TOKENS ? d->music_first + value : -1;
+    };
+    std::vector<int> out;
+    size_t           from  = 0;
+    auto             flush = [&](size_t to) {
+        if (to == from) return;
+        const std::vector<int> part = tokenize_plain(d->vocab, text.data() + from, to - from);
+        out.insert(out.end(), part.begin(), part.end());
+    };
+    for (size_t at = text.find("<|"); at != std::string::npos;) {
+        const int id = music(at);
+        if (id < 0) {
+            at = text.find("<|", at + 1);
+            continue;
+        }
+        flush(at);
+        out.push_back(id);
+        from = at + SIZE;
+        at   = text.find("<|", from);
+    }
+    flush(text.size());
+    return out;
 }
 
 std::string Lm::detokenize(const std::vector<int> & ids) const {
@@ -1280,6 +1509,7 @@ bool Lm::use_passes(float passes, std::string * err) {
     llama_synchronize(d->context);
     llama_set_loop_passes(d->context, passes);
     for (Slot & slot : d->slots) slot.exact = false;
+    d->forget_openings();
     return true;
 }
 
@@ -1292,6 +1522,7 @@ bool Lm::use_lora(const std::string & path, float scale, std::string * err) {
         d->lora_on    = !off;
         d->lora_scale = off ? 0.0f : scale;
         for (Slot & slot : d->slots) slot.exact = false;
+        d->forget_openings();
         fprintf(stderr, "[LM] lora %s\n", off ? "off" : (path + " at " + std::to_string(scale)).c_str());
     };
     if (!off && d->opts.blend && std::filesystem::path(path).extension() != ".gguf") {
@@ -1456,6 +1687,7 @@ SampleResult Lm::sample(const Recipe & r, const std::vector<int> & ids_in, const
             d->batch_cv.notify_all();
         }
     } active(d.get(), !draft);
+    s.batched = !draft;
     try {
         std::vector<Lane> lanes(lanes_in.begin(), lanes_in.begin() + std::min((int) lanes_in.size(), d->spare_lanes));
         if (!draft && s.base == 0) d->draft_stale = d->speculative != nullptr;

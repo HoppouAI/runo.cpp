@@ -30,6 +30,7 @@ struct Recipe {
     int32_t          allow_first = -1, allow_last = -1, block_first = -1, block_last = -1;
     int              draft = 0;
     bool             guide_within = false;  // guidance only reweights the tokens the plain lane would sample from
+    size_t           opening = 0;           // tokens at the start other songs and retries share, read once and kept
     std::vector<int> stops;
 };
 
@@ -38,6 +39,7 @@ struct Lane {
     std::vector<int> ids;
     double           scale = 1.0;
     const double *   live  = nullptr;  // read before every token when set, the caller changes it from on_token
+    size_t           opening = 0;      // same as the recipe's
 };
 
 // the music stage cannot see the reference frames within frames of the spot that lines up in time, 0 is off
