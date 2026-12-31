@@ -1096,6 +1096,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "LANE_CONV",
     "AXIAL_BLOCK",
     "SNAKE_BLOCK",
+    "GDN_MIX",
     "RWKV_WKV7",
     "SOLVE_TRI",
     "GATED_DELTA_NET",
@@ -1125,7 +1126,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1217,6 +1218,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "lane_conv(x, k, taps, b)",
     "axial_block(x, pack, turn, bias)",
     "snake_block(x, a, b, w, wb, up, skip, bias)",
+    "gdn_mix(x, taps)",
     "rwkv_wkv7(r, w, k, v, a, b, s)",
     "A X = B, A triangular, solve X",
     "gated_delta_net(q, k, v, g, beta, s)",
@@ -1246,7 +1248,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6138,6 +6140,32 @@ struct ggml_tensor * ggml_snake_block(
     result->src[5] = up;
     result->src[6] = skip;
     result->src[7] = bias;
+
+    return result;
+}
+
+// ggml_gdn_mix
+
+struct ggml_tensor * ggml_gdn_mix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * taps,
+        int                   head,
+        int                   unit,
+        int                   raw) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && ggml_is_matrix(x) && x->ne[0] % head == 0);
+    GGML_ASSERT(taps->type == GGML_TYPE_F32 && ggml_is_contiguous(taps) && ggml_is_matrix(taps) && taps->ne[0] == x->ne[0]);
+    GGML_ASSERT(unit*head <= x->ne[0] && raw*head <= x->ne[0]);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, x->ne[0] + raw*head, x->ne[1]);
+
+    ggml_set_op_params_i32(result, 0, head);
+    ggml_set_op_params_i32(result, 1, unit);
+    ggml_set_op_params_i32(result, 2, raw);
+
+    result->op     = GGML_OP_GDN_MIX;
+    result->src[0] = x;
+    result->src[1] = taps;
 
     return result;
 }

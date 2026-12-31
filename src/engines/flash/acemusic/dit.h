@@ -86,6 +86,7 @@ struct Dit {
     struct ggml_tensor *  in_positions, *in_reverse, *velocity;
 
     DitLora lora;
+    bool    fused = false;  // the card takes the delta net's input preparation as one op
 
     double seconds_backbone;  // time spent in backbone evaluations since load
     int    evaluations;
@@ -246,7 +247,14 @@ static void dit_load(Dit * m, const char * path, const char * expected_refiner =
         runo::fatal();
     }
     m->refiner_staging.clear();
-    m->prompt_embed     = (const ggml_fp16_t *) gf_get_data(m->file, "prompt.embed");
+    const char * env = getenv("RUNO_FLASH_FUSED_DIT");
+    if (m->backends.has_gpu && !(env && !strcmp(env, "0"))) {
+        struct ggml_context * probe = ggml_init({ 8 * ggml_tensor_overhead(), NULL, true });
+        struct ggml_tensor *  x     = ggml_new_tensor_2d(probe, GGML_TYPE_F32, 6 * b.delta_dim, 4);
+        m->fused = ggml_backend_supports_op(m->backends.backend, ggml_gdn_mix(probe, x, x, b.delta_dim, 4, 2));
+        ggml_free(probe);
+    }
+    m->prompt_embed    = (const ggml_fp16_t *) gf_get_data(m->file, "prompt.embed");
     m->lyric_embed      = (const ggml_fp16_t *) gf_get_data(m->file, "lyric.embed");
     m->silence          = (const float *) gf_get_data(m->file, "silence");
     m->silence_rows     = (int) ggml_get_tensor(m->file.meta, "silence")->ne[1];
@@ -352,32 +360,38 @@ static struct ggml_tensor * dit_gdn(struct ggml_context * ctx,
     // weight per channel; this needs no transposed copy of the sequence.
     struct ggml_tensor * qkv      = dit_mm(m, ctx, l.qkv, x);  // [2 * key + value, S]
     const int64_t        channels = qkv->ne[0];
-    struct ggml_tensor * padded   = ggml_pad_ext(ctx, qkv, 0, 0, t.taps - 1, 0, 0, 0, 0, 0);
     struct ggml_tensor * mixed    = NULL;
-    for (int tap = 0; tap < t.taps; tap++) {
-        struct ggml_tensor * shifted = ggml_view_2d(ctx, padded, channels, S, padded->nb[1], tap * padded->nb[1]);
-        struct ggml_tensor * weight  = ggml_view_1d(ctx, l.conv, channels, tap * l.conv->nb[1]);
-        shifted                      = ggml_mul(ctx, shifted, weight);
-        mixed                        = mixed ? ggml_add(ctx, mixed, shifted) : shifted;
-    }
-    mixed = ggml_silu(ctx, mixed);
+    struct ggml_tensor * unit     = NULL;
+    if (m->fused) {
+        // the whole preparation as one op, with the plain query heads after the rest when the refiner wants them
+        mixed = unit = ggml_gdn_mix(ctx, qkv, l.conv, (int) D, (int) (2 * H), query ? (int) H : 0);
+    } else {
+        struct ggml_tensor * padded = ggml_pad_ext(ctx, qkv, 0, 0, t.taps - 1, 0, 0, 0, 0, 0);
+        for (int tap = 0; tap < t.taps; tap++) {
+            struct ggml_tensor * shifted = ggml_view_2d(ctx, padded, channels, S, padded->nb[1], tap * padded->nb[1]);
+            struct ggml_tensor * weight  = ggml_view_1d(ctx, l.conv, channels, tap * l.conv->nb[1]);
+            shifted                      = ggml_mul(ctx, shifted, weight);
+            mixed                        = mixed ? ggml_add(ctx, mixed, shifted) : shifted;
+        }
+        mixed = ggml_silu(ctx, mixed);
 
-    // Queries and keys are scaled to unit length per head: x * rsqrt(sum(x * x) + 1e-6). The
-    // lengths are taken over all heads at once (the value heads' are not used), which keeps
-    // the tensor in one piece.
-    const int64_t        heads = channels / D;
-    struct ggml_tensor * split = ggml_reshape_3d(ctx, mixed, D, heads, S);
-    struct ggml_tensor * length =
-        ggml_sqrt(ctx, ggml_scale_bias(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, split)), 1.0f, 1e-6f));
-    struct ggml_tensor * unit = ggml_div(ctx, split, length);
-    const size_t         nb = mixed->nb[0], row = mixed->nb[1];
+        // Queries and keys are scaled to unit length per head: x * rsqrt(sum(x * x) + 1e-6). The
+        // lengths are taken over all heads at once (the value heads' are not used), which keeps
+        // the tensor in one piece.
+        const int64_t        heads = channels / D;
+        struct ggml_tensor * split = ggml_reshape_3d(ctx, mixed, D, heads, S);
+        struct ggml_tensor * length =
+            ggml_sqrt(ctx, ggml_scale_bias(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, split)), 1.0f, 1e-6f));
+        unit = ggml_div(ctx, split, length);
+    }
+    const size_t nb = mixed->nb[0], row = mixed->nb[1];
     struct ggml_tensor * q = ggml_view_4d(ctx, unit, D, H, S, 1, D * nb, row, row * S, 0);
     struct ggml_tensor * k = ggml_view_4d(ctx, unit, D, H, S, 1, D * nb, row, row * S, key * nb);
     struct ggml_tensor * v = ggml_view_4d(ctx, mixed, D, H, S, 1, D * nb, row, row * S, 2 * key * nb);
 
     if (query) {
         // The message branch reads the post-SiLU query before the recurrence normalizes it.
-        *query = ggml_view_2d(ctx, mixed, key, S, row, 0);
+        *query = ggml_view_2d(ctx, mixed, key, S, row, m->fused ? channels * nb : 0);
     }
 
     // Per head and token: the log of the state's decay and the write strength.

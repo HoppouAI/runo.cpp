@@ -412,6 +412,7 @@ extern "C" {
         GGML_OP_LANE_CONV,
         GGML_OP_AXIAL_BLOCK,
         GGML_OP_SNAKE_BLOCK,
+        GGML_OP_GDN_MIX,
         GGML_OP_RWKV_WKV7,
         GGML_OP_SOLVE_TRI,
         GGML_OP_GATED_DELTA_NET,
@@ -2453,6 +2454,15 @@ extern "C" {
             int                   stride_freq,
             int                   stride_time,
             enum ggml_type        type);
+
+    // what a gated delta net reads: x [channels, rows] through a causal depthwise conv taps [channels, taps] and silu, the first unit heads scaled to length 1, then raw heads once more as they were
+    GGML_API struct ggml_tensor * ggml_gdn_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * taps,
+            int                   head,
+            int                   unit,
+            int                   raw);
 
     GGML_API struct ggml_tensor * ggml_gated_linear_attn(
             struct ggml_context * ctx,
