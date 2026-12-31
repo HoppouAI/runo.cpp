@@ -1843,6 +1843,7 @@ struct SepStep {
     std::string                                      input;
     std::vector<std::pair<std::string, std::string>> keep;
     int                                              passes = 0;
+    bool                                             mono   = false;  // the model hears both sides mixed to the center
 };
 
 struct SepOutput {
@@ -1921,22 +1922,23 @@ static void separate_worker(std::shared_ptr<Job>   job,
         if (!e) {
             return fail("separation model not found");
         }
-        const bool fission = sf_is_file(e->path.c_str());
+        const bool fission = sf_is_file(e->path.c_str()), vr = !fission && vr_is_file(e->path.c_str());
         ModelKey   key;
-        key.kind          = fission ? MODEL_FISSION : MODEL_SEP;
+        key.kind          = fission ? MODEL_FISSION : vr ? MODEL_VR : MODEL_SEP;
         key.path          = e->path;
         key.max_seq       = 0;
         key.n_kv_sets     = 0;
         key.adapter_scale = 1.0f;
-        BSRModel * bs     = fission ? nullptr : store_require_sep(g_store, key);
+        BSRModel * bs     = fission || vr ? nullptr : store_require_sep(g_store, key);
         SFModel *  sf     = fission ? store_require_fission(g_store, key) : nullptr;
-        if (!bs && !sf) {
+        VRModel *  net    = vr ? store_require_vr(g_store, key) : nullptr;
+        if (!bs && !sf && !net) {
             return fail("could not load the separation model");
         }
-        ModelHandle guard(g_store, fission ? (void *) sf : (void *) bs);
+        ModelHandle guard(g_store, fission ? (void *) sf : vr ? (void *) net : (void *) bs);
 
-        const std::vector<std::string> & stems = fission ? sf->cfg.stems : bs->cfg.stems;
-        const std::string                rest  = fission ? sf->cfg.residual : stems.size() == 1 ? bs->cfg.secondary : "";
+        const std::vector<std::string> & stems = fission ? sf->cfg.stems : vr ? net->stems : bs->cfg.stems;
+        const std::string                rest  = fission ? sf->cfg.residual : vr ? net->residual : stems.size() == 1 ? bs->cfg.secondary : "";
         const int                        NS    = (int) stems.size();
         std::vector<bool>                want(NS, false);
         for (const auto & kv : st.keep) {
@@ -1949,9 +1951,17 @@ static void separate_worker(std::shared_ptr<Job>   job,
             }
         }
         const std::vector<float> & in = bufs[st.input];
-        int                        sr =fission ? sf->cfg.sample_rate : bs->cfg.sample_rate, n = L;
+        int                        sr = fission ? sf->cfg.sample_rate : vr ? 44100 : bs->cfg.sample_rate, n = L;
         const float *              x  = in.data();
         float *                    rs = nullptr;
+        std::vector<float>         center;
+        if (st.mono) {
+            center.resize((size_t) 2 * L);
+            for (int k = 0; k < L; k++) {
+                center[k] = center[(size_t) L + k] = 0.5f * (in[k] + in[(size_t) L + k]);
+            }
+            x = center.data();
+        }
         if (sr != 48000) {
             rs = audio_resample(x, L, 48000, sr, 2, &n);
             x  = rs;
@@ -1961,7 +1971,7 @@ static void separate_worker(std::shared_ptr<Job>   job,
         }
         std::vector<std::vector<float>> out;
         char                            label[192];
-        snprintf(label, sizeof(label), "%d/%d %s", (int) i + 1, (int) steps.size(), (fission ? sf->cfg.name : bs->cfg.name).c_str());
+        snprintf(label, sizeof(label), "%d/%d %s", (int) i + 1, (int) steps.size(), (fission ? sf->cfg.name : vr ? net->name : bs->cfg.name).c_str());
         std::vector<SepTrack> tracks(NS);
         SepTrack              over;
         SepReady              ready;
@@ -1998,6 +2008,7 @@ static void separate_worker(std::shared_ptr<Job>   job,
         }
         // the uvr models need their chunks to overlap
         bool ok = fission ? sf_separate_stems(sf, x, n, overlap, st.passes, want, out, sep_cancelled, job.get(), label, ready) :
+                  vr      ? vr_separate(net, x, n, out, sep_cancelled, job.get(), label, ready) :
                             bsr_separate_stems(bs, x, n, overlap == 1 ? 2 : overlap, out, sep_cancelled, job.get(), label, ready);
         free(rs);
         if (!ok) {
@@ -2147,7 +2158,8 @@ static void handle_separate(const httplib::Request & req, httplib::Response & re
     size_t       idx, max;
     yyjson_val * v;
     yyjson_arr_foreach(yyjson_obj_get(root, "steps"), idx, max, v) {
-        SepStep st{ str(v, "model", ""), str(v, "input", "mix"), {}, (int) yyjson_get_int(yyjson_obj_get(v, "passes")) };
+        SepStep st{ str(v, "model", ""), str(v, "input", "mix"), {}, (int) yyjson_get_int(yyjson_obj_get(v, "passes")),
+                    yyjson_get_bool(yyjson_obj_get(v, "mono")) };
         if (!registry_find(reg.sep, st.model.c_str())) {
             err = "unknown separation model: " + st.model;
         } else if (!known.count(st.input)) {

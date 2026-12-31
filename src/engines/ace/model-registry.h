@@ -134,7 +134,7 @@ static std::string registry_classify_gguf(const char * path) {
     if (arch == "acestep-vae") {
         return "VAE";
     }
-    if (arch == "bs-roformer" || arch == "stem-fission") {
+    if (arch == "bs-roformer" || arch == "stem-fission" || arch == "vr_cascaded") {
         return "Sep";
     }
     return "";

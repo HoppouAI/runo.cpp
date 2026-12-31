@@ -109,7 +109,7 @@ struct ModelStore {
     bool               budget_resolved;
     uint64_t           tick;
     ggml_backend_dev_t gpu_dev;
-    size_t             reserve[MODEL_FISSION + 1];
+    size_t             reserve[MODEL_VR + 1];
 
     // real resident size of every key loaded so far, better than the file size guess on reloads
     std::unordered_map<ModelKey, size_t, ModelKeyHash, ModelKeyEq> known_bytes;
@@ -338,6 +338,7 @@ ModelStore * store_create(EvictPolicy policy, size_t budget_bytes) {
     s->reserve[MODEL_FSQ_DETOK]   = 256 * MB;
     s->reserve[MODEL_SEP]         = 2048 * MB;
     s->reserve[MODEL_FISSION]     = 2048 * MB;
+    s->reserve[MODEL_VR]          = 1280 * MB;
     fprintf(stderr, "[Store] Created (policy=%s)\n",
             policy == EVICT_STRICT ? "STRICT" : (policy == EVICT_NEVER ? "NEVER" : "BUDGET"));
     return s;
@@ -435,6 +436,11 @@ static void del_sep(void * p) {
 static void del_fission(void * p) {
     sf_free(static_cast<SFModel *>(p));
     delete static_cast<SFModel *>(p);
+}
+
+static void del_vr(void * p) {
+    vr_free(static_cast<VRModel *>(p));
+    delete static_cast<VRModel *>(p);
 }
 
 // Weight buffer size helpers: different modules use different field names
@@ -732,6 +738,33 @@ SFModel * store_require_fission(ModelStore * s, const ModelKey & k) {
     }
     install_entry(s, k, m, sf_weight_bytes(m), "Fission", del_fission);
     fprintf(stderr, "[Store] Load Fission: %.0f ms\n", t.ms());
+    return m;
+}
+
+VRModel * store_require_vr(ModelStore * s, const ModelKey & k) {
+    std::lock_guard<std::mutex> lock(s->mtx);
+    if (auto * hit = cache_hit<VRModel>(s, k)) {
+        if (s->policy == EVICT_BUDGET) {
+            make_room(s, k, true);
+        }
+        room_from_others(s, k, true);
+        return hit;
+    }
+    if (s->policy == EVICT_STRICT) {
+        evict_all_except(s, k);
+    } else if (s->policy == EVICT_BUDGET) {
+        make_room(s, k, false);
+    }
+    room_from_others(s, k);
+    Timer     t;
+    VRModel * m = new VRModel();
+    if (!vr_load(m, k.path.c_str())) {
+        vr_free(m);
+        delete m;
+        return nullptr;
+    }
+    install_entry(s, k, m, vr_weight_bytes(m), "VR", del_vr);
+    fprintf(stderr, "[Store] Load VR: %.0f ms\n", t.ms());
     return m;
 }
 

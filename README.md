@@ -17,7 +17,7 @@ This is the engine behind [Runo](https://github.com/HoppouAI/Runo), our music ap
 | Engine | What it does | Video memory |
 |---|---|---|
 | **ACE Music v1 Flash** | Plans the whole song, writes a score, then writes the music tokens and renders them. Covers, remix, extend, describe a song from its audio, LoRAs on the composer and on the DiT that renders the sound (`lora` and `dit_lora` in a request, both can run on the same song), an optional hiss filter. | about 9 GB at 4 bit, 10 GB at 8 bit, 12 GB at 16 bit |
-| **ACE-Step 1.5** | Text to music, the composer LM, repaint and covers, understand and align, and stem separation and dereverb with BS-RoFormer or Meta's Stem Fission. | 6 GB and up |
+| **ACE-Step 1.5** | Text to music, the composer LM, repaint and covers, understand and align, stem separation and dereverb with BS-RoFormer or Meta's Stem Fission, and echo removal with UVR's De-Echo. | 6 GB and up |
 | **YuE2** | Writes a lead sheet and sings it. Comes with the SheetSage2 and SheetSage2-Refined transcribers, the YuE2 VAE and the audio tokenizers. | 8 GB for 3B, 10 GB or more for FTW 4.6B |
 | **Lyrics aligner** | Places each lyric line on a finished song, so lyrics can follow along while it plays. | small, fits next to the others |
 | **Voice conversion** | Sings a vocal again with a trained voice, HSVC and RVC (v1 and v2) both work. It keeps the melody, timing and words of the take you give it. | about 1.2 GB |
@@ -185,6 +185,8 @@ The `scripts` folder turns the original checkpoints into the gguf files the serv
 | `convert_ms2_encoder.py` | The MS2 latent encoder Flash uses to hear real songs |
 | `convert_hissyfilter.py` | Flash's optional hiss filter |
 | `convert_stem_fission.py` | Stem Fission Small, Large and dereverb as F16, Q8 or Q4 |
+| `convert_bs_roformer.py` | A BS-RoFormer checkpoint made for MSST, with its yaml, like DeEffect |
+| `convert_vr.py` | UVR's 4 band VR 5.1 networks, like De-Echo Normal |
 | `convert_rvc.py` | `rvc-contentvec.gguf`, the content model most RVC voices use |
 | `convert_hsvc.py` | `voice` turns a trained HSVC voice (`.pth`) into a gguf, `shared` makes the one file every voice needs from SpIn v2 and HSPE, `rmvpe` makes the better pitch model from `rmvpe.pt` |
 | `convert_fx_encoder.py` | `studio-afx-rep.gguf` and `studio-fx-encoder.gguf`, the models that hear effects |
@@ -216,6 +218,8 @@ runo.cpp only exists because of these projects:
 | [Fx-Encoder++](https://github.com/SonyResearch/Fx-Encoder_PlusPlus) | Sony Research | CC BY-NC 4.0, non commercial | Hears the effects on a vocal, strongest on reverb |
 | [BS-RoFormer](https://github.com/lucidrains/BS-RoFormer) | Phil Wang, the UVR and MSST communities | MIT | Stem separation and its checkpoints |
 | [Stem Fission](https://github.com/facebookresearch/stem-fission) | Meta, with an audio encoder from [PupuM2D](https://github.com/sizigi/PupuM2D) | MIT | Stem separation and dereverb |
+| [Ultimate Vocal Remover](https://github.com/Anjok07/ultimatevocalremovergui) | Anjok07, aufr33 and tsurumeso, De-Echo weights by FoxJoy | MIT code, no license stated for the weights | Takes the echo off a vocal |
+| [DeEffect](https://huggingface.co/gilliaan/Stem-Separation-Models) | gilliaan | CC BY-NC-SA 4.0, non commercial | Takes every effect off a vocal |
 | [cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [yyjson](https://github.com/ibireme/yyjson), [minimp3](https://github.com/lieff/minimp3), [dr_libs](https://github.com/mackron/dr_libs) | their authors | MIT and similar | The server, json, mp3 and wav handling |
 
 The Flash and YuE2 engines started out as our own C++ ports and now live here.

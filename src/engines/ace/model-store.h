@@ -56,6 +56,7 @@
 #include "stem-fission.h"
 #include "vae-enc.h"
 #include "vae.h"
+#include "vr-net.h"
 
 #include <cstddef>
 #include <string>
@@ -73,6 +74,7 @@ enum ModelKind {
     MODEL_FSQ_DETOK,  // DetokGGML      from acestep-v15-*.gguf (detokenizer.*)
     MODEL_SEP,        // BSRModel       from a bs-roformer stem separation gguf
     MODEL_FISSION,    // SFModel        from a stem-fission gguf
+    MODEL_VR,         // VRModel        from a vr_cascaded gguf
 };
 
 struct ModelKey {
@@ -126,6 +128,7 @@ TokGGML *    store_require_fsq_tok(ModelStore * s, const ModelKey & k);
 DetokGGML *  store_require_fsq_detok(ModelStore * s, const ModelKey & k);
 BSRModel *   store_require_sep(ModelStore * s, const ModelKey & k);
 SFModel *    store_require_fission(ModelStore * s, const ModelKey & k);
+VRModel *    store_require_vr(ModelStore * s, const ModelKey & k);
 
 // Release decrements the refcount for the module behind this handle.
 // Pass exactly the pointer returned by require. After release, the pointer
