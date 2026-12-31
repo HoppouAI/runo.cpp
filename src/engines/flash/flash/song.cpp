@@ -723,6 +723,17 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
         if (lm_done.load()) render_progress();
     };
 
+    // every window gets the render reference as locked frames in front, they come off again before the decoder
+    auto denoise = [&](DitJob & job) {
+        const auto & tokens = req.render_reference_tokens;
+        if (tokens.empty()) return audio_.denoise(job);
+        job.music_tokens.insert(job.music_tokens.begin(), tokens.begin(), tokens.end());
+        job.reference.insert(job.reference.begin(), req.render_reference_latent.begin(), req.render_reference_latent.end());
+        std::vector<float> rows = audio_.denoise(job);
+        rows.erase(rows.begin(), rows.begin() + tokens.size() * LATENT_DIM);
+        return rows;
+    };
+
     // streaming windows render on their own thread while the lm keeps writing, like the reference workers
     std::mutex              stream_mu;
     std::condition_variable stream_cv;
@@ -780,7 +791,7 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
             {
                 // a whole window per turn, so each song hears new audio before the next one renders
                 Turn turn(turns_);
-                window_latent = audio_.denoise(job);
+                window_latent = denoise(job);
                 if (cancelled()) return;
                 pcm = audio_.decode(window_latent, length, committed - (int64_t) start * SAMPLES_PER_FRAME, false);
             }
@@ -863,7 +874,7 @@ SongResult Engine::run(const SongRequest & req, const SongCallbacks & cb) {
         job.init         = req.init_latent;
         job.init_noise   = req.init_noise;
         Turn turn(turns_);
-        latent = audio_.denoise(job);
+        latent = denoise(job);
         if (cancelled()) throw Cancelled();
         progress("decode", 0, 1);
         std::vector<float> pcm = audio_.decode(latent, (int) music.size(), 0, false);

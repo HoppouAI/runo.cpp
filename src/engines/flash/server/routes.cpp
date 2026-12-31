@@ -496,6 +496,12 @@ SongRequest parse_request(const json & j) {
         r.init_latent = j["init_latent"].get<std::vector<float>>();
         r.init_noise  = std::clamp(j.value("init_noise", 0.7f), 0.01f, 1.0f);
     }
+    if (j.contains("render_reference_tokens") && j["render_reference_tokens"].is_array() && !j["render_reference_tokens"].empty()) {
+        for (auto & v : j["render_reference_tokens"]) r.render_reference_tokens.push_back(std::clamp(v.get<int>(), 0, 32767));
+        if (j.contains("render_reference_latent") && j["render_reference_latent"].is_array()) r.render_reference_latent = j["render_reference_latent"].get<std::vector<float>>();
+        if (r.render_reference_latent.size() != r.render_reference_tokens.size() * 128) throw std::runtime_error("render_reference_latent needs 128 numbers for every render reference token");
+        if (!r.prefix_tokens.empty() || !r.suffix_tokens.empty() || !r.init_latent.empty()) throw std::runtime_error("a render reference only works on new songs and covers, not when continuing or repainting one");
+    }
     if (j.contains("music_tokens") && j["music_tokens"].is_array()) {
         for (auto & v : j["music_tokens"]) r.tokens.push_back(std::clamp(v.get<int>(), 0, 32767));
     }
@@ -1071,6 +1077,7 @@ void register_routes(runo::Routes & svr, State & st) {
             { "max_batch", 1 },
             { "parallel", st.mem.mode == "low" ? 1 : st.mem.parallel },
             { "yue2_renderer", (bool) runo::yue2_renderer() },
+            { "render_reference", true },
             { "samplers", json::array({ "ab3", "midpoint", "er_sde", "euler", "euler16", "euler50" }) },
             { "pending", st.jobs.pending() },
             { "memory", st.mem.mode },

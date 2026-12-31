@@ -54,6 +54,8 @@ struct SongRequest {
     std::vector<float> prefix_yue;     // [frames, 64] the same thing as a yue2 vae latent, translated here
     std::vector<int>   suffix_tokens;  // repaint: the song after the new part, the dit leads the new part into it
     std::vector<float> suffix_latent;  // [frames, 128] that part's latent
+    std::vector<int>   render_reference_tokens;  // another song's music tokens, only the dit hears them and nothing of them is played
+    std::vector<float> render_reference_latent;  // [frames, 128] that song's latent, one row per token
     std::string sampler = "ab3";
     int         steps   = 15;
     int         redo    = 16;
