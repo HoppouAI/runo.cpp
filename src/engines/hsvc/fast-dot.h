@@ -49,14 +49,44 @@ HSVC_TARGET inline void dots_avx2(const float * rows, const float * x, int count
         _mm_storeu_ps(out + r, _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1)));
     }
 }
+
+HSVC_TARGET inline float dot_avx2(const float * a, const float * b, int n) {
+    __m256 s[4];
+    for (int j = 0; j < 4; j++) s[j] = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 32 <= n; i += 32) {
+        s[0] = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), s[0]);
+        s[1] = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), s[1]);
+        s[2] = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16), s[2]);
+        s[3] = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24), s[3]);
+    }
+    for (; i + 8 <= n; i += 8) s[0] = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), s[0]);
+    const __m256 all = _mm256_add_ps(_mm256_add_ps(s[0], s[1]), _mm256_add_ps(s[2], s[3]));
+    const __m128 two = _mm_add_ps(_mm256_castps256_ps128(all), _mm256_extractf128_ps(all, 1));
+    const __m128 one = _mm_add_ps(two, _mm_movehl_ps(two, two));
+    float        sum = _mm_cvtss_f32(_mm_add_ss(one, _mm_shuffle_ps(one, one, 1)));
+    for (; i < n; i++) sum += a[i] * b[i];
+    return sum;
+}
 #endif
+
+// ggml built with it means the program needs such a cpu anyway
+inline bool has_fast_dot() {
+    static const bool fast = ggml_cpu_has_avx2() && ggml_cpu_has_fma();
+    return fast;
+}
+
+inline float dot(const float * a, const float * b, int n) {
+#ifdef HSVC_AVX2
+    if (has_fast_dot()) return dot_avx2(a, b, n);
+#endif
+    return dot_lanes(a, b, n);
+}
 
 // rows is [count][n], count has to divide by 4 and n by 16
 inline void dots(const float * rows, const float * x, int count, int n, float * out) {
 #ifdef HSVC_AVX2
-    // ggml built with it means the program needs such a cpu anyway
-    static const bool fast = ggml_cpu_has_avx2() && ggml_cpu_has_fma();
-    if (fast) return dots_avx2(rows, x, count, n, out);
+    if (has_fast_dot()) return dots_avx2(rows, x, count, n, out);
 #endif
     for (int r = 0; r < count; r++) out[r] = dot_lanes(rows + (size_t) r * n, x, n);
 }

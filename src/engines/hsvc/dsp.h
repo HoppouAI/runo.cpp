@@ -1,11 +1,17 @@
 // hsvc signal code that stays on the cpu: fft, stft, resampling and the harmonic plus noise source
 #pragma once
 
+#include "fast-dot.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace hsvc {
@@ -81,6 +87,78 @@ struct Fft {
                     out[i + q * m] = sum;
                 }
             }
+        }
+    }
+};
+
+// power spectrum of real frames for sizes that are a power of two, the inner loops are laid out so the compiler can vectorize them
+class PowerFft {
+  public:
+    int n;
+
+    explicit PowerFft(int size) : n(size), half_(size / 2) {
+        for (int len = half_; len >= 4; len /= 4)
+            for (int p = 0; p < len / 4; p++)
+                for (int k = 1; k < 4; k++) turns_.push_back(turn(p * k, len));
+        for (int k = 0; k <= half_; k++) split_.push_back(turn(k, n));
+    }
+
+    // work keeps its memory between frames, power gets bins 0..n/2
+    void run(const float * x, std::vector<float> & work, float * power) const {
+        const int h = half_;
+        work.resize((size_t) h * 4);
+        float *ar = work.data(), *ai = ar + h, *br = ai + h, *bi = br + h;
+        for (int i = 0; i < h; i++) {
+            ar[i] = x[2 * i];
+            ai[i] = x[2 * i + 1];
+        }
+        const Cpx * w   = turns_.data();
+        int         len = h, s = 1;
+        for (; len >= 4; len /= 4, s *= 4) {
+            const int m = len / 4;
+            for (int p = 0; p < m; p++, w += 3) quarter(ar + s * p, ai + s * p, br + s * 4 * p, bi + s * 4 * p, s * m, s, w);
+            std::swap(ar, br);
+            std::swap(ai, bi);
+        }
+        if (len == 2) {
+            for (int q = 0; q < s; q++) {
+                br[q]     = ar[q] + ar[q + s];
+                bi[q]     = ai[q] + ai[q + s];
+                br[q + s] = ar[q] - ar[q + s];
+                bi[q + s] = ai[q] - ai[q + s];
+            }
+            std::swap(ar, br);
+            std::swap(ai, bi);
+        }
+        for (int k = 0; k <= h; k++) {
+            const int   a = k == h ? 0 : k, b = k == 0 ? 0 : h - k;
+            const float er = ar[a] + ar[b], ei = ai[a] - ai[b], dr = ar[a] - ar[b], di = ai[a] + ai[b];
+            const Cpx   t  = split_[k];
+            const float re = 0.5f * (er + t.re * di + t.im * dr), im = 0.5f * (ei + t.im * di - t.re * dr);
+            power[k]       = re * re + im * im;
+        }
+    }
+
+  private:
+    int              half_;
+    std::vector<Cpx> turns_, split_;
+
+    static Cpx turn(int64_t k, int size) { return { (float) std::cos(-2 * kPi * (double) k / size), (float) std::sin(-2 * kPi * (double) k / size) }; }
+
+    static void quarter(const float * __restrict xr, const float * __restrict xi, float * __restrict yr, float * __restrict yi, int gap, int s, const Cpx * w) {
+        const float w1r = w[0].re, w1i = w[0].im, w2r = w[1].re, w2i = w[1].im, w3r = w[2].re, w3i = w[2].im;
+        for (int q = 0; q < s; q++) {
+            const float sr = xr[q] + xr[q + 2 * gap], si = xi[q] + xi[q + 2 * gap], tr = xr[q] - xr[q + 2 * gap], ti = xi[q] - xi[q + 2 * gap];
+            const float ur = xr[q + gap] + xr[q + 3 * gap], ui = xi[q + gap] + xi[q + 3 * gap], vr = xr[q + gap] - xr[q + 3 * gap], vi = xi[q + gap] - xi[q + 3 * gap];
+            const float br = tr + vi, bi = ti - vr, cr = sr - ur, ci = si - ui, dr = tr - vi, di = ti + vr;
+            yr[q]         = sr + ur;
+            yi[q]         = si + ui;
+            yr[q + s]     = br * w1r - bi * w1i;
+            yi[q + s]     = br * w1i + bi * w1r;
+            yr[q + 2 * s] = cr * w2r - ci * w2i;
+            yi[q + 2 * s] = cr * w2i + ci * w2r;
+            yr[q + 3 * s] = dr * w3r - di * w3i;
+            yi[q + 3 * s] = dr * w3i + di * w3r;
         }
     }
 };
@@ -170,11 +248,9 @@ struct Stft {
 };
 
 // kaiser windowed sinc, flat to 0.91 of the lower nyquist and down 120 dB at it
-inline std::vector<float> resample(const std::vector<float> & x, int from, int to) {
-    if (from == to || x.empty()) return x;
-    const int    g = std::gcd(from, to), up = to / g, down = from / g;
-    const double ratio = std::min(1.0, (double) to / from), beta = 0.1102 * (120.0 - 8.7), cut = 0.9565 * ratio;
-    const int    half = (int) std::ceil(92.0 / ratio), taps = 2 * half;
+inline std::vector<float> resample_table(int up, double ratio, int half) {
+    const double beta = 0.1102 * (120.0 - 8.7), cut = 0.9565 * ratio;
+    const int    taps = 2 * half;
     auto         i0   = [](double v) {
         double s = 1, t = 1;
         for (int k = 1; k < 60 && t > s * 1e-17; k++) s += t *= v * v / 4 / k / k;
@@ -193,25 +269,46 @@ inline std::vector<float> resample(const std::vector<float> & x, int from, int t
             for (int t = 0; t < taps; t++) table[(size_t) p * taps + t] = (float) (h[t] / sum);
         }
     });
+    return table;
+}
+
+inline std::vector<float> resample(const std::vector<float> & x, int from, int to) {
+    if (from == to || x.empty()) return x;
+    const int    g = std::gcd(from, to), up = to / g, down = from / g;
+    const double ratio = std::min(1.0, (double) to / from);
+    const int    half = (int) std::ceil(92.0 / ratio), taps = 2 * half;
+
+    // a table takes longer to make than to use, so the small ones for usual rates stay
+    using Table = std::shared_ptr<const std::vector<float>>;
+    static std::mutex                           mu;
+    static std::map<std::pair<int, int>, Table> known;
+    Table                                       kept;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        const auto                  hit = known.find({ up, down });
+        if (hit != known.end()) kept = hit->second;
+    }
+    if (!kept) {
+        kept = std::make_shared<const std::vector<float>>(resample_table(up, ratio, half));
+        std::lock_guard<std::mutex> lock(mu);
+        if (kept->size() < ((size_t) 1 << 20) && known.size() < 16) known[{ up, down }] = kept;
+    }
+    const std::vector<float> & table = *kept;
     std::vector<float> out((size_t) std::llround((double) x.size() * to / from));
     parallel_for((int) out.size(), [&](int i0_, int i1) {
         for (int i = i0_; i < i1; i++) {
             const int64_t pos = (int64_t) i * down, base = pos / up - half + 1;
             const float * h   = table.data() + (size_t) (pos % up) * taps;
-            float         acc[8] = {};
             if (base >= 0 && base + taps <= (int64_t) x.size()) {
-                const float * s = x.data() + base;
-                int           t = 0;
-                for (; t + 8 <= taps; t += 8)
-                    for (int k = 0; k < 8; k++) acc[k] += s[t + k] * h[t + k];
-                for (; t < taps; t++) acc[0] += s[t] * h[t];
-            } else {
-                for (int t = 0; t < taps; t++)
-                    if (base + t >= 0 && base + t < (int64_t) x.size()) acc[0] += x[base + t] * h[t];
+                out[i] = dot(x.data() + base, h, taps);
+                continue;
             }
-            out[i] = std::accumulate(acc, acc + 8, 0.0f);
+            float sum = 0;
+            for (int t = 0; t < taps; t++)
+                if (base + t >= 0 && base + t < (int64_t) x.size()) sum += x[base + t] * h[t];
+            out[i] = sum;
         }
-    }, 4096);
+    }, 65536);
     return out;
 }
 

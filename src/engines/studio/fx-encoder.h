@@ -26,7 +26,7 @@ class FxEncoder {
         window_  = w_.floats("window");
         mel_     = w_.floats("mel");
         const int bins = fft_.n / 2 + 1;
-        if ((int) window_.size() != fft_.n || mel_.size() != (size_t) mels_ * bins) throw std::runtime_error(path + " has a bad filterbank");
+        if (fft_.n < 8 || (fft_.n & (fft_.n - 1)) != 0 || (int) window_.size() != fft_.n || mel_.size() != (size_t) mels_ * bins) throw std::runtime_error(path + " has a bad filterbank");
         for (int m = 0; m < mels_; m++) {
             const float * row  = mel_.data() + (size_t) m * bins;
             int           from = 0, to = bins;
@@ -35,7 +35,7 @@ class FxEncoder {
             span_.push_back({ from, to });
         }
         for (const char * part : { "mid", "side", "pool", "head.0", "head.1" })
-            if (w_.has(std::string(part) + ".weight")) heads_.push_back({ part, w_.floats(std::string(part) + ".weight"), w_.floats(std::string(part) + ".bias") });
+            if (w_.has(std::string(part) + ".weight")) heads_.push_back({ w_.get(std::string(part) + ".weight"), w_.get(std::string(part) + ".bias") });
         if (heads_.size() != (mid_side ? 2u : 3u)) throw std::runtime_error(path + " has no head");
     }
 
@@ -90,19 +90,8 @@ class FxEncoder {
     static constexpr int    kWidth  = 2048;
 
     struct Head {
-        std::string        name;
-        std::vector<float> weight, bias;
+        ggml_tensor *weight, *bias;
     };
-
-    std::vector<float> apply(const Head & h, const std::vector<float> & x, bool relu) const {
-        std::vector<float> y(h.bias);
-        for (size_t i = 0; i < y.size(); i++) {
-            const float * row = h.weight.data() + i * x.size();
-            for (size_t k = 0; k < x.size(); k++) y[i] += row[k] * x[k];
-            if (relu) y[i] = std::max(0.0f, y[i]);
-        }
-        return y;
-    }
 
     static std::vector<float> unit(std::vector<float> v) {
         double sum = 0;
@@ -116,25 +105,27 @@ class FxEncoder {
     void picture(const std::vector<float> & x, float * out, int frames) const {
         const int n = fft_.n, bins = n / 2 + 1;
         hsvc::parallel_for(frames, [&, n, bins](int f0, int f1) {
-            std::vector<hsvc::Cpx> in(n), all(n);
-            std::vector<float>     power(bins);
+            std::vector<float> in(n), work, power(bins);
             for (int f = f0; f < f1; f++) {
-                for (int i = 0; i < n; i++) {
-                    int64_t at = std::abs((int64_t) f * hop_ - n / 2 + i);
-                    if (at >= (int64_t) x.size()) at = 2 * ((int64_t) x.size() - 1) - at;
-                    in[i] = { x[at] * window_[i], 0 };
+                const int64_t from = (int64_t) f * hop_ - n / 2;
+                if (from >= 0 && from + n <= (int64_t) x.size()) {
+                    for (int i = 0; i < n; i++) in[i] = x[from + i] * window_[i];
+                } else {
+                    for (int i = 0; i < n; i++) {
+                        int64_t at = std::abs(from + i);
+                        if (at >= (int64_t) x.size()) at = 2 * ((int64_t) x.size() - 1) - at;
+                        in[i] = x[at] * window_[i];
+                    }
                 }
-                fft_.run(in.data(), all.data());
-                for (int k = 0; k < bins; k++) power[k] = all[k].re * all[k].re + all[k].im * all[k].im;
+                fft_.run(in.data(), work, power.data());
                 for (int m = 0; m < mels_; m++) {
-                    const float * row = mel_.data() + (size_t) m * bins;
-                    float         sum = 0;
-                    for (int k = span_[m].first; k < span_[m].second; k++) sum += row[k] * power[k];
+                    const auto [k0, k1]            = span_[m];
+                    const float sum                = hsvc::dot(mel_.data() + (size_t) m * bins + k0, power.data() + k0, k1 - k0);
                     const float db                 = 10 * std::log10(std::max(sum, 1e-10f));
                     out[(size_t) f * mels_ + m] = (std::clamp(db, -80.0f, 40.0f) + 80) / 60 - 1;
                 }
             }
-        }, 16);
+        }, 128);
     }
 
     void run(const Pictures & seen_, size_t first, size_t count, std::vector<std::vector<std::vector<float>>> & out) {
@@ -151,33 +142,39 @@ class FxEncoder {
             }
             if (b < 5) x = ggml_pool_2d(g.ctx, x, GGML_OP_POOL_AVG, 2, 2, 2, 2, 0, 0);
         }
-        x = ggml_mean(g.ctx, x);
-        g.run({ x });
-        const std::vector<float> seen = hsvc::Graph::read(x);
-        const int                T    = (int) x->ne[1];
-        std::vector<std::vector<float>> pooled;
-        for (int i = 0; i < images; i++) {
-            std::vector<float> v(kWidth);
-            for (int c = 0; c < kWidth; c++) {
-                const float * row = seen.data() + ((size_t) i * kWidth + c) * T;
-                float         sum = 0, top = row[0];
-                for (int t = 0; t < T; t++) {
-                    sum += row[t];
-                    top = std::max(top, row[t]);
-                }
-                v[c] = top + sum / (float) T;
-            }
-            pooled.push_back(std::move(v));
-        }
+        x           = ggml_mean(g.ctx, x);
+        const int T = (int) x->ne[1];
+        x           = ggml_add(g.ctx, ggml_pool_2d(g.ctx, x, GGML_OP_POOL_MAX, 1, T, 1, T, 0, 0), ggml_pool_2d(g.ctx, x, GGML_OP_POOL_AVG, 1, T, 1, T, 0, 0));
+        x           = ggml_reshape_2d(g.ctx, x, kWidth, images);
+
+        auto head = [&](size_t h, ggml_tensor * in) {
+            ggml_tensor * y = ggml_mul_mat(g.ctx, heads_[h].weight, in);
+            ggml_prec_set_acc(y, GGML_PREC_F32);
+            return ggml_add(g.ctx, y, heads_[h].bias);
+        };
+        std::vector<ggml_tensor *> outs;
+        if (mid_side) outs = { head(0, x), head(1, x) };
+        else outs = { head(2, ggml_relu(g.ctx, head(1, ggml_relu(g.ctx, head(0, x))))) };
+        g.run(outs);
+
+        std::vector<std::vector<float>> seen;
+        for (ggml_tensor * t : outs) seen.push_back(hsvc::Graph::read(t));
+        // with mid and side the pictures take turns, so each head only gets its own ones
+        const size_t turns = outs.size();
         for (size_t i = 0; i < count; i++) {
-            if (mid_side) out.push_back({ unit(apply(heads_[0], pooled[i * 2], false)), unit(apply(heads_[1], pooled[i * 2 + 1], false)) });
-            else out.push_back({ unit(apply(heads_[2], apply(heads_[1], apply(heads_[0], pooled[i], true), true), false)) });
+            std::vector<std::vector<float>> vectors;
+            for (size_t p = 0; p < turns; p++) {
+                const size_t  wide = (size_t) outs[p]->ne[0];
+                const float * at   = seen[p].data() + (i * turns + p) * wide;
+                vectors.push_back(unit({ at, at + wide }));
+            }
+            out.push_back(std::move(vectors));
         }
     }
 
     hsvc::Weights                    w_;
     hsvc::Device &                   dev_;
-    hsvc::Fft                        fft_;
+    hsvc::PowerFft                   fft_;
     int                              hop_ = 0, mels_ = 0;
     std::vector<float>               window_, mel_;
     std::vector<std::pair<int, int>> span_;
