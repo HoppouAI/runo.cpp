@@ -408,6 +408,8 @@ extern "C" {
         GGML_OP_ADD_REL_POS,
         GGML_OP_RWKV_WKV6,
         GGML_OP_GATED_LINEAR_ATTN,
+        GGML_OP_GRU,
+        GGML_OP_LANE_CONV,
         GGML_OP_RWKV_WKV7,
         GGML_OP_SOLVE_TRI,
         GGML_OP_GATED_DELTA_NET,
@@ -2390,6 +2392,23 @@ extern "C" {
             struct ggml_tensor  * tf,
             struct ggml_tensor  * td,
             struct ggml_tensor  * state);
+
+    // both directions of a torch gru, x [6H, n_seqs, T] is the input after its matrix and biases (forward gates first), r [H, 3H, 2], b [H, 2] the recurrent bias the reset gate scales, gives [2H, n_seqs, T]
+    GGML_API struct ggml_tensor * ggml_gru(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * r,
+            struct ggml_tensor  * b);
+
+    // per channel: a conv over frames k [C, K] plus bias b [C], then y[lane] += taps [C, n] times y[lane + offsets[n]], x [C, lanes, batch, frames]
+    GGML_API struct ggml_tensor * ggml_lane_conv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * taps,
+            struct ggml_tensor  * b,
+            int                   dilation,
+            const int           * offsets);
 
     GGML_API struct ggml_tensor * ggml_gated_linear_attn(
             struct ggml_context * ctx,

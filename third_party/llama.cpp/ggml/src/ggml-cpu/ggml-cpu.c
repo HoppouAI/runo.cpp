@@ -2140,6 +2140,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_gla(params, tensor);
             } break;
+        case GGML_OP_GRU:
+            {
+                ggml_compute_forward_gru(params, tensor);
+            } break;
+        case GGML_OP_LANE_CONV:
+            {
+                ggml_compute_forward_lane_conv(params, tensor);
+            } break;
         case GGML_OP_RWKV_WKV7:
             {
                 ggml_compute_forward_rwkv_wkv7(params, tensor);
@@ -2498,6 +2506,11 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             {
                 n_tasks = n_threads;
             } break;
+        case GGML_OP_GRU:
+            {
+                n_tasks = MIN(n_threads, 2*node->ne[1]);
+            } break;
+        case GGML_OP_LANE_CONV:
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_GATED_LINEAR_ATTN:
         case GGML_OP_RWKV_WKV7:

@@ -1091,6 +1091,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "ADD_REL_POS",
     "RWKV_WKV6",
     "GATED_LINEAR_ATTN",
+    "GRU",
+    "LANE_CONV",
     "RWKV_WKV7",
     "SOLVE_TRI",
     "GATED_DELTA_NET",
@@ -1120,7 +1122,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1208,6 +1210,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "add_rel_pos(x)",
     "rwkv_wkv6(k, v, r, tf, td, s)",
     "gated_linear_attn(k, v, q, gate, s)",
+    "gru(x, r, b)",
+    "lane_conv(x, k, taps, b)",
     "rwkv_wkv7(r, w, k, v, a, b, s)",
     "A X = B, A triangular, solve X",
     "gated_delta_net(q, k, v, g, beta, s)",
@@ -1237,7 +1241,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5910,6 +5914,60 @@ struct ggml_tensor * ggml_rwkv_wkv6(
     result->src[3] = tf;
     result->src[4] = td;
     result->src[5] = state;
+
+    return result;
+}
+
+// ggml_gru
+
+struct ggml_tensor * ggml_gru(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * r,
+        struct ggml_tensor  * b) {
+    const int64_t H = r->ne[0];
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[0] == 6*H && x->ne[3] == 1);
+    GGML_ASSERT((r->type == GGML_TYPE_F16 || r->type == GGML_TYPE_F32) && ggml_is_contiguous(r) && r->ne[1] == 3*H && r->ne[2] == 2);
+    GGML_ASSERT(b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) && ggml_nelements(b) == 2*H);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*H, x->ne[1], x->ne[2]);
+
+    result->op     = GGML_OP_GRU;
+    result->src[0] = x;
+    result->src[1] = r;
+    result->src[2] = b;
+
+    return result;
+}
+
+// ggml_lane_conv
+
+struct ggml_tensor * ggml_lane_conv(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * taps,
+        struct ggml_tensor  * b,
+        int                   dilation,
+        const int           * offsets) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x));
+    GGML_ASSERT(k->type == GGML_TYPE_F32 && ggml_is_contiguous(k) && k->ne[0] == x->ne[0] && k->ne[1] % 2 == 1);
+    GGML_ASSERT(taps->type == GGML_TYPE_F32 && ggml_is_contiguous(taps) && taps->ne[0] == x->ne[0]);
+    GGML_ASSERT(taps->ne[1] < GGML_MAX_OP_PARAMS/(int64_t) sizeof(int32_t));
+    GGML_ASSERT(b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) && ggml_nelements(b) == x->ne[0]);
+
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, x);
+
+    ggml_set_op_params_i32(result, 0, dilation);
+    for (int i = 0; i < (int) taps->ne[1]; i++) {
+        ggml_set_op_params_i32(result, 1 + i, offsets[i]);
+    }
+
+    result->op     = GGML_OP_LANE_CONV;
+    result->src[0] = x;
+    result->src[1] = k;
+    result->src[2] = taps;
+    result->src[3] = b;
 
     return result;
 }

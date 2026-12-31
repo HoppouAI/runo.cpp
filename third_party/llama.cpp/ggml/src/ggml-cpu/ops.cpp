@@ -11232,6 +11232,89 @@ static void ggml_compute_forward_gla_f32(
 }
 
 
+// ggml_compute_forward_lane_conv
+
+void ggml_compute_forward_lane_conv(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * x = dst->src[0], * k = dst->src[1], * taps = dst->src[2], * b = dst->src[3];
+    const int64_t C = x->ne[0], P = x->ne[1], B = x->ne[2], T = x->ne[3], K = k->ne[1], total = B*T;
+    const int64_t dilation = ggml_get_op_params_i32(dst, 0);
+
+    std::vector<float> mid(C*P);
+    for (int64_t i = total*params->ith/params->nth, end = total*(params->ith + 1)/params->nth; i < end; i++) {
+        const int64_t t = i/B;
+        const float * bias = (const float *) b->data;
+        for (int64_t p = 0; p < P; p++) {
+            std::copy(bias, bias + C, mid.begin() + p*C);
+        }
+        for (int64_t j = 0; j < K; j++) {
+            const int64_t at = t + (j - K/2)*dilation;
+            if (at < 0 || at >= T) {
+                continue;
+            }
+            const float * w = (const float *) k->data + j*C, * from = (const float *) x->data + (at*B + i%B)*C*P;
+            for (int64_t p = 0; p < P; p++) {
+                for (int64_t c = 0; c < C; c++) {
+                    mid[p*C + c] += from[p*C + c]*w[c];
+                }
+            }
+        }
+        float * out = (float *) dst->data + i*C*P;
+        std::copy(mid.begin(), mid.end(), out);
+        for (int64_t j = 0; j < taps->ne[1]; j++) {
+            const int64_t offset = ggml_get_op_params_i32(dst, 1 + (int) j);
+            const float * w = (const float *) taps->data + j*C;
+            for (int64_t p = std::max<int64_t>(0, -offset); p < std::min(P, P - offset); p++) {
+                for (int64_t c = 0; c < C; c++) {
+                    out[p*C + c] += mid[(p + offset)*C + c]*w[c];
+                }
+            }
+        }
+    }
+}
+
+// ggml_compute_forward_gru, one task takes some sequences of one direction
+
+void ggml_compute_forward_gru(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * x = dst->src[0], * r = dst->src[1], * b = dst->src[2];
+    const int64_t H = r->ne[0], N = x->ne[1], T = x->ne[2], total = 2*N;
+    const int64_t first = total*params->ith/params->nth, last = total*(params->ith + 1)/params->nth;
+
+    std::vector<float> rows, h(H), s(3*H);
+    int64_t            have = -1;
+    for (int64_t i = first; i < last; i++) {
+        const int64_t d = i/N, n = i%N;
+        if (have != d) {
+            const char * from = (const char *) r->data + d*r->nb[2];
+            rows.resize(3*H*H);
+            if (r->type == GGML_TYPE_F16) {
+                ggml_fp16_to_fp32_row((const ggml_fp16_t *) from, rows.data(), 3*H*H);
+            } else {
+                memcpy(rows.data(), from, 3*H*H*sizeof(float));
+            }
+            have = d;
+        }
+        const float * bias = (const float *) b->data + d*H;
+        std::fill(h.begin(), h.end(), 0.0f);
+        for (int64_t k = 0; k < T; k++) {
+            const int64_t t  = d ? T - 1 - k : k;
+            const float * in = (const float *) x->data + (t*N + n)*6*H + d*3*H;
+            float *       out = (float *) dst->data + (t*N + n)*2*H + d*H;
+            for (int64_t j = 0; j < 3*H; j++) {
+                ggml_vec_dot_f32((int) H, &s[j], 0, rows.data() + j*H, 0, h.data(), 0, 1);
+            }
+            for (int64_t j = 0; j < H; j++) {
+                const float reset = 1.0f/(1.0f + expf(-in[j] - s[j])), keep = 1.0f/(1.0f + expf(-in[H + j] - s[H + j]));
+                const float next  = tanhf(in[2*H + j] + reset*(s[2*H + j] + bias[j]));
+                h[j] = out[j] = next + keep*(h[j] - next);
+            }
+        }
+    }
+}
+
 void ggml_compute_forward_gla(
         const ggml_compute_params * params,
         ggml_tensor * dst) {

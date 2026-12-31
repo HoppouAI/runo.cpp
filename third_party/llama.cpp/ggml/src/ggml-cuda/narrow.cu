@@ -258,6 +258,8 @@ int ggml_cuda_try_fuse_narrow(ggml_backend_cuda_context & ctx, ggml_cgraph * cgr
         case GGML_OP_MUL:      return nw_fuse_gate(ctx, cgraph, i);
         case GGML_OP_CONT:
         case GGML_OP_CONV_2D:  return ggml_cuda_try_fuse_conv2d_flat(ctx, cgraph, i);
+        // nothing to fuse, it writes halves by itself once it is marked
+        case GGML_OP_LANE_CONV: ggml_cuda_narrow_mark(ctx, cgraph, i); return 0;
         default:               return 0;
     }
 }

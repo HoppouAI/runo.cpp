@@ -63,6 +63,8 @@
 #include "ggml-cuda/upscale.cuh"
 #include "ggml-cuda/wkv.cuh"
 #include "ggml-cuda/gla.cuh"
+#include "ggml-cuda/gru.cuh"
+#include "ggml-cuda/lane-conv.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
@@ -2828,6 +2830,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_GATED_LINEAR_ATTN:
             ggml_cuda_op_gated_linear_attn(ctx, dst);
             break;
+        case GGML_OP_GRU:
+            ggml_cuda_op_gru(ctx, dst);
+            break;
+        case GGML_OP_LANE_CONV:
+            ggml_cuda_op_lane_conv(ctx, dst);
+            break;
         case GGML_OP_GATED_DELTA_NET:
             ggml_cuda_op_gated_delta_net(ctx, dst);
             break;
@@ -4551,6 +4559,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_GATED_LINEAR_ATTN:
         case GGML_OP_RWKV_WKV7:
             return true;
+        case GGML_OP_LANE_CONV:
+            return op->src[0]->ne[0] % 4 == 0 && ggml_nelements(op) < (int64_t) INT_MAX*2;
+        case GGML_OP_GRU:
+            return op->src[1]->type == GGML_TYPE_F16 && fast_fp16_hardware_available(ggml_cuda_info().devices[dev_ctx->device].cc);
         case GGML_OP_GATED_DELTA_NET:
             return ggml_are_same_stride(op->src[0], op->src[1]);
         case GGML_OP_DSV4_HC_COMB:
