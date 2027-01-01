@@ -85,9 +85,11 @@ class FxEncoder {
     bool        mid_side = false;
 
   private:
+    static constexpr int kWidth = 2048;
+    static constexpr int S      = hsvc::PowerFft::kSeveral;  // frames drawn at once
+
     // the first layers are big, more pictures at once only costs memory
-    static constexpr size_t kImages = 4;
-    static constexpr int    kWidth  = 2048;
+    static constexpr size_t kImages = 8;
 
     struct Head {
         ggml_tensor *weight, *bias;
@@ -104,28 +106,38 @@ class FxEncoder {
     // log mels of one channel squeezed into -1 to 1
     void picture(const std::vector<float> & x, float * out, int frames) const {
         const int n = fft_.n, bins = n / 2 + 1;
-        hsvc::parallel_for(frames, [&, n, bins](int f0, int f1) {
-            std::vector<float> in(n), work, power(bins);
-            for (int f = f0; f < f1; f++) {
-                const int64_t from = (int64_t) f * hop_ - n / 2;
-                if (from >= 0 && from + n <= (int64_t) x.size()) {
-                    for (int i = 0; i < n; i++) in[i] = x[from + i] * window_[i];
-                } else {
+        hsvc::parallel_for((frames + S - 1) / S, [&, n, bins](int g0, int g1) {
+            std::vector<float> in((size_t) n * S), work, power((size_t) bins * S), edges((size_t) n * S);
+            for (int g = g0; g < g1; g++) {
+                const int     f0 = g * S, held = std::min(S, frames - f0);
+                const float * from_[S];
+                for (int j = 0; j < S; j++) {
+                    const int64_t from = (int64_t) (f0 + std::min(j, held - 1)) * hop_ - n / 2;
+                    from_[j]           = x.data() + from;
+                    if (from >= 0 && from + n <= (int64_t) x.size()) continue;
+                    float * edge = edges.data() + (size_t) j * n;
                     for (int i = 0; i < n; i++) {
                         int64_t at = std::abs(from + i);
                         if (at >= (int64_t) x.size()) at = 2 * ((int64_t) x.size() - 1) - at;
-                        in[i] = x[at] * window_[i];
+                        edge[i] = x[at];
+                    }
+                    from_[j] = edge;
+                }
+                hsvc::weave(from_, window_.data(), n, in.data());
+                fft_.run_several(in.data(), work, power.data());
+                for (int m = 0; m < mels_; m++) {
+                    const auto [k0, k1] = span_[m];
+                    const float * bank  = mel_.data() + (size_t) m * bins;
+                    float         sum[S] = {};
+                    for (int k = k0; k < k1; k++)
+                        for (int j = 0; j < S; j++) sum[j] += bank[k] * power[(size_t) k * S + j];
+                    for (int j = 0; j < held; j++) {
+                        const float db                       = 10 * std::log10(std::max(sum[j], 1e-10f));
+                        out[(size_t) (f0 + j) * mels_ + m] = (std::clamp(db, -80.0f, 40.0f) + 80) / 60 - 1;
                     }
                 }
-                fft_.run(in.data(), work, power.data());
-                for (int m = 0; m < mels_; m++) {
-                    const auto [k0, k1]            = span_[m];
-                    const float sum                = hsvc::dot(mel_.data() + (size_t) m * bins + k0, power.data() + k0, k1 - k0);
-                    const float db                 = 10 * std::log10(std::max(sum, 1e-10f));
-                    out[(size_t) f * mels_ + m] = (std::clamp(db, -80.0f, 40.0f) + 80) / 60 - 1;
-                }
             }
-        }, 128);
+        }, 128 / S);
     }
 
     void run(const Pictures & seen_, size_t first, size_t count, std::vector<std::vector<std::vector<float>>> & out) {
@@ -137,7 +149,8 @@ class FxEncoder {
         for (int b = 0; b < 6; b++) {
             for (int c = 0; c < 2; c++) {
                 const std::string at = "block." + std::to_string(b) + "." + std::to_string(c);
-                x                    = ggml_conv_2d(g.ctx, w_.get(at + ".weight"), x, 1, 1, 1, 1, 1, 1);
+                x                    = ggml_conv_2d_direct(g.ctx, w_.get(at + ".weight"), x, 1, 1, 1, 1, 1, 1);
+                x->op_params[7]      = 1;  // winograd on cuda
                 x                    = ggml_relu(g.ctx, ggml_add(g.ctx, x, g.per_channel(w_.get(at + ".bias"))));
             }
             if (b < 5) x = ggml_pool_2d(g.ctx, x, GGML_OP_POOL_AVG, 2, 2, 2, 2, 0, 0);

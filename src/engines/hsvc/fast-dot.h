@@ -68,6 +68,51 @@ HSVC_TARGET inline float dot_avx2(const float * a, const float * b, int n) {
     for (; i < n; i++) sum += a[i] * b[i];
     return sum;
 }
+
+// 8 stretches times a window, written so their samples take turns, n has to divide by 8
+HSVC_TARGET inline void weave_avx2(const float * const * x, const float * window, int n, float * out) {
+    for (int i = 0; i < n; i += 8, out += 64) {
+        const __m256 w = _mm256_loadu_ps(window + i);
+        __m256       r[8], t[8];
+        for (int j = 0; j < 8; j++) r[j] = _mm256_mul_ps(_mm256_loadu_ps(x[j] + i), w);
+        for (int j = 0; j < 8; j += 2) {
+            t[j]     = _mm256_unpacklo_ps(r[j], r[j + 1]);
+            t[j + 1] = _mm256_unpackhi_ps(r[j], r[j + 1]);
+        }
+        for (int j = 0; j < 8; j += 4) {
+            r[j]     = _mm256_shuffle_ps(t[j], t[j + 2], 0x44);
+            r[j + 1] = _mm256_shuffle_ps(t[j], t[j + 2], 0xEE);
+            r[j + 2] = _mm256_shuffle_ps(t[j + 1], t[j + 3], 0x44);
+            r[j + 3] = _mm256_shuffle_ps(t[j + 1], t[j + 3], 0xEE);
+        }
+        for (int j = 0; j < 4; j++) {
+            _mm256_storeu_ps(out + j * 8, _mm256_permute2f128_ps(r[j], r[j + 4], 0x20));
+            _mm256_storeu_ps(out + (j + 4) * 8, _mm256_permute2f128_ps(r[j], r[j + 4], 0x31));
+        }
+    }
+}
+
+// the inner loop of a radix 4 step, gives back how far it got, w is three complex turns
+HSVC_TARGET inline int quarter_avx2(const float * xr, const float * xi, float * yr, float * yi, int gap, int s, const float * w) {
+    const __m256 w1r = _mm256_set1_ps(w[0]), w1i = _mm256_set1_ps(w[1]), w2r = _mm256_set1_ps(w[2]), w2i = _mm256_set1_ps(w[3]), w3r = _mm256_set1_ps(w[4]), w3i = _mm256_set1_ps(w[5]);
+    int          q   = 0;
+    for (; q + 8 <= s; q += 8) {
+        const __m256 x0r = _mm256_loadu_ps(xr + q), x1r = _mm256_loadu_ps(xr + q + gap), x2r = _mm256_loadu_ps(xr + q + 2 * gap), x3r = _mm256_loadu_ps(xr + q + 3 * gap);
+        const __m256 x0i = _mm256_loadu_ps(xi + q), x1i = _mm256_loadu_ps(xi + q + gap), x2i = _mm256_loadu_ps(xi + q + 2 * gap), x3i = _mm256_loadu_ps(xi + q + 3 * gap);
+        const __m256 sr = _mm256_add_ps(x0r, x2r), si = _mm256_add_ps(x0i, x2i), tr = _mm256_sub_ps(x0r, x2r), ti = _mm256_sub_ps(x0i, x2i);
+        const __m256 ur = _mm256_add_ps(x1r, x3r), ui = _mm256_add_ps(x1i, x3i), vr = _mm256_sub_ps(x1r, x3r), vi = _mm256_sub_ps(x1i, x3i);
+        const __m256 br = _mm256_add_ps(tr, vi), bi = _mm256_sub_ps(ti, vr), cr = _mm256_sub_ps(sr, ur), ci = _mm256_sub_ps(si, ui), dr = _mm256_sub_ps(tr, vi), di = _mm256_add_ps(ti, vr);
+        _mm256_storeu_ps(yr + q, _mm256_add_ps(sr, ur));
+        _mm256_storeu_ps(yi + q, _mm256_add_ps(si, ui));
+        _mm256_storeu_ps(yr + q + s, _mm256_fmsub_ps(br, w1r, _mm256_mul_ps(bi, w1i)));
+        _mm256_storeu_ps(yi + q + s, _mm256_fmadd_ps(br, w1i, _mm256_mul_ps(bi, w1r)));
+        _mm256_storeu_ps(yr + q + 2 * s, _mm256_fmsub_ps(cr, w2r, _mm256_mul_ps(ci, w2i)));
+        _mm256_storeu_ps(yi + q + 2 * s, _mm256_fmadd_ps(cr, w2i, _mm256_mul_ps(ci, w2r)));
+        _mm256_storeu_ps(yr + q + 3 * s, _mm256_fmsub_ps(dr, w3r, _mm256_mul_ps(di, w3i)));
+        _mm256_storeu_ps(yi + q + 3 * s, _mm256_fmadd_ps(dr, w3i, _mm256_mul_ps(di, w3r)));
+    }
+    return q;
+}
 #endif
 
 // ggml built with it means the program needs such a cpu anyway
@@ -81,6 +126,14 @@ inline float dot(const float * a, const float * b, int n) {
     if (has_fast_dot()) return dot_avx2(a, b, n);
 #endif
     return dot_lanes(a, b, n);
+}
+
+inline void weave(const float * const * x, const float * window, int n, float * out) {
+#ifdef HSVC_AVX2
+    if (has_fast_dot()) return weave_avx2(x, window, n, out);
+#endif
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < 8; j++) out[i * 8 + j] = x[j][i] * window[i];
 }
 
 // rows is [count][n], count has to divide by 4 and n by 16

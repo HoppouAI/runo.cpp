@@ -8,7 +8,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -36,6 +38,7 @@ std::mutex              g_mu;  // held while the models load or listen
 std::mutex              g_info;
 std::string             g_dir, g_device;
 std::atomic<bool>       g_loaded{ false };
+std::mutex              g_swap;  // only for a look at g_model or putting another one in, g_mu comes first
 std::shared_ptr<Loaded> g_model;
 
 std::string utf8(const fs::path & p) {
@@ -80,10 +83,17 @@ json status() {
     return { { "available", !names.empty() }, { "loaded", g_loaded.load() }, { "models", g_dir }, { "listeners", names } };
 }
 
+void put(std::shared_ptr<Loaded> model) {
+    {
+        std::lock_guard<std::mutex> lock(g_swap);
+        std::swap(g_model, model);
+        g_loaded = g_model != nullptr;
+    }
+}
+
 void unload() {
     if (g_model) fprintf(stderr, "[studio] unloaded the effect listeners\n");
-    g_model.reset();
-    g_loaded = false;
+    put(nullptr);
 }
 
 void load(const std::vector<Entry> & found, const std::string & where) {
@@ -95,17 +105,134 @@ void load(const std::vector<Entry> & found, const std::string & where) {
         need += (size_t) fs::file_size(fs::u8path(e.file), ec);
     }
     if (g_model && g_model->where == where && g_model->files == files) return;
-    g_model.reset();
-    g_loaded = false;
+    put(nullptr);
     if (where != "CPU") runo::memory_make_room("studio", need + ((size_t) 1024 << 20), where);
     auto made    = std::make_shared<Loaded>();
     made->device = std::make_unique<hsvc::Device>(where);
     made->where  = where;
     for (const std::string & f : files) made->ears.push_back(std::make_unique<FxEncoder>(f, *made->device));
     made->files = files;
-    g_model     = made;
-    g_loaded    = true;
+    put(made);
     fprintf(stderr, "[studio] loaded %zu effect listeners on %s (%.0f MB)\n", files.size(), ggml_backend_name(made->device->gpu), (double) made->bytes() / 1048576.0);
+}
+
+// the models when they are ready, without waiting for a batch on the gpu
+std::shared_ptr<Loaded> loaded(const std::vector<Entry> & found, const std::string & where) {
+    std::lock_guard<std::mutex> lock(g_swap);
+    if (!g_model || g_model->where != where || g_model->files.size() != found.size()) return nullptr;
+    for (size_t i = 0; i < found.size(); i++)
+        if (g_model->files[i] != found[i].file) return nullptr;
+    return g_model;
+}
+
+// the last one to let go of unloaded models frees them, that can't happen next to a batch on the gpu
+struct Borrowed {
+    std::shared_ptr<Loaded> model;
+
+    ~Borrowed() {
+        if (!model) return;
+        {
+            std::lock_guard<std::mutex> lock(g_swap);
+            if (g_model == model) {
+                model.reset();
+                return;
+            }
+        }
+        std::lock_guard<std::mutex> lock(g_mu);
+        model.reset();
+    }
+};
+
+// splits the cpu between the requests that draw right now
+struct FairShare {
+    static inline std::atomic<int> drawing{ 0 };
+    const int                      before = hsvc::most_threads;
+
+    FairShare() { hsvc::most_threads = std::clamp((int) std::thread::hardware_concurrency() / 2 / ++drawing, 1, before); }
+    ~FairShare() {
+        drawing--;
+        hsvc::most_threads = before;
+    }
+};
+
+using Heard = std::vector<std::vector<std::vector<std::vector<float>>>>;  // model, clip, part, number
+
+// a request that has its pictures ready and wants the gpu
+struct Waiting {
+    Loaded *                         model;
+    std::vector<FxEncoder::Pictures> pictures;
+    Heard                            heard;
+    std::string                      error;
+    bool                             done = false;
+};
+
+constexpr size_t        kTogether = 16;  // clips
+std::mutex              g_line_mu;
+std::condition_variable g_line_cv;
+std::deque<Waiting *>   g_line;
+bool                    g_busy = false;
+
+void hear(const std::vector<Waiting *> & group) {
+    try {
+        std::lock_guard<std::mutex> lock(g_mu);
+        Loaded &                    model = *group[0]->model;
+        for (size_t m = 0; m < model.ears.size(); m++) {
+            FxEncoder::Pictures all;
+            all.frames = group[0]->pictures[m].frames;
+            for (const Waiting * w : group) {
+                all.clips += w->pictures[m].clips;
+                all.data.insert(all.data.end(), w->pictures[m].data.begin(), w->pictures[m].data.end());
+            }
+            auto   heard = model.ears[m]->listen(all);
+            size_t at    = 0;
+            for (Waiting * w : group) {
+                const size_t n = w->pictures[m].clips;
+                w->heard.emplace_back(std::make_move_iterator(heard.begin() + at), std::make_move_iterator(heard.begin() + at + n));
+                at += n;
+            }
+        }
+    } catch (const std::exception & ex) {
+        for (Waiting * w : group) w->error = ex.what();
+    }
+}
+
+bool fits(const Waiting & a, const Waiting & b) {
+    if (a.model != b.model) return false;
+    for (size_t m = 0; m < a.pictures.size(); m++)
+        if (a.pictures[m].frames != b.pictures[m].frames) return false;
+    return true;
+}
+
+// whoever finds the gpu free runs everything in line that has the same length, the others wait for their result
+void hear_together(Waiting & mine) {
+    std::unique_lock<std::mutex> lock(g_line_mu);
+    g_line.push_back(&mine);
+    while (true) {
+        g_line_cv.wait(lock, [&] { return mine.done || !g_busy; });
+        if (mine.done) break;
+        g_busy = true;
+        std::vector<Waiting *> group;
+        size_t                 clips = 0;
+        for (auto it = g_line.begin(); it != g_line.end();) {
+            Waiting *    w = *it;
+            const size_t n = w->pictures[0].clips;
+            if (group.empty() || (fits(*w, *group[0]) && clips + n <= kTogether)) {
+                group.push_back(w);
+                clips += n;
+                it = g_line.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        lock.unlock();
+        hear(group);
+        lock.lock();
+        for (Waiting * w : group) w->done = true;
+        g_busy = false;
+        g_line_cv.notify_all();
+    }
+    lock.unlock();
+    if (!mine.error.empty()) throw std::runtime_error(mine.error);
 }
 
 void listen(const httplib::Request & req, httplib::Response & res) {
@@ -161,31 +288,37 @@ void listen(const httplib::Request & req, httplib::Response & res) {
             clips[c].right[i] = std::isfinite(pair[1]) ? pair[1] : 0.0f;
         }
     }
-    std::shared_ptr<Loaded> model;
+    Borrowed held;
+    auto &   model = held.model;
     try {
         const auto t0 = std::chrono::steady_clock::now();
-        {
+        if (where.empty()) where = "CPU";
+        model = loaded(found, where);
+        if (!model) {
             std::lock_guard<std::mutex> lock(g_mu);
-            load(found, where.empty() ? "CPU" : where);
+            load(found, where);
             model = g_model;
         }
-        std::vector<FxEncoder::Pictures> pictures;
-        for (const auto & e : model->ears) pictures.push_back(e->draw(clips));
-        std::lock_guard<std::mutex> lock(g_mu);
-        json                        models = json::array();
-        for (size_t i = 0; i < model->ears.size(); i++) {
-            FxEncoder & e = *model->ears[i];
-            models.push_back({ { "name", e.name }, { "parts", e.parts() }, { "clips", e.listen(pictures[i]) } });
+        Waiting mine{ model.get() };
+        {
+            FairShare share;
+            for (const auto & e : model->ears) mine.pictures.push_back(e->draw(clips));
         }
+        hear_together(mine);
+        json models = json::array();
+        for (size_t i = 0; i < model->ears.size(); i++) models.push_back({ { "name", model->ears[i]->name }, { "parts", model->ears[i]->parts() }, { "clips", mine.heard[i] } });
         const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         reply(res, 200, { { "models", models }, { "took", took } });
-        model.reset();
-        if (!keep) unload();
+        if (!keep) {
+            std::lock_guard<std::mutex> lock(g_mu);
+            if (g_model == model) unload();
+            model.reset();
+        }
     } catch (const std::exception & ex) {
         fprintf(stderr, "[studio] failed: %s\n", ex.what());
         reply(res, 500, { { "error", ex.what() } });
-        model.reset();
         std::lock_guard<std::mutex> lock(g_mu);
+        model.reset();
         unload();
     }
 }

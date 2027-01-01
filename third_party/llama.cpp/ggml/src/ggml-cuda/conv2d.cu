@@ -1,4 +1,5 @@
 #include "conv2d.cuh"
+#include "conv2d-wino.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
 
@@ -428,6 +429,10 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     // same number of input channels
     GGML_ASSERT(input->ne[2] == kernel->ne[2]);
+
+    if (ggml_cuda_conv2d_wino(ctx, dst)) {
+        return;
+    }
 
     cudaStream_t st = ctx.stream();
 

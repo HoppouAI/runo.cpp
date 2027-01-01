@@ -18,8 +18,11 @@ namespace hsvc {
 
 constexpr double kPi = 3.14159265358979323846;
 
+// lower it on a thread that shares the cpu with others doing the same
+inline thread_local int most_threads = 16;
+
 template <class Fn> void parallel_for(int n, Fn fn, int least = 1) {
-    int threads = std::max(1, std::min(16, (int) std::thread::hardware_concurrency() / 2));
+    int threads = std::max(1, std::min(most_threads, (int) std::thread::hardware_concurrency() / 2));
     threads     = std::min(threads, std::max(1, n / std::max(1, least)));
     std::vector<std::thread> pool;
     for (int t = 1; t < threads; t++) pool.emplace_back([=] { fn((int) ((int64_t) n * t / threads), (int) ((int64_t) n * (t + 1) / threads)); });
@@ -104,13 +107,13 @@ class SplitFft {
                 for (int k = 1; k < 4; k++) turns_.push_back(unit_turn(p * k, len));
     }
 
-    // a goes in, b is room for as much, both get overwritten and a points at the result after
-    void run(float *& ar, float *& ai, float *& br, float *& bi) const {
+    // a goes in, b is room for as much, both get overwritten and a points at the result after, several go at once when their samples take turns
+    void run(float *& ar, float *& ai, float *& br, float *& bi, int several = 1) const {
         const Cpx * w   = turns_.data();
-        int         len = n, s = 1;
+        int         len = n, s = several;
         for (; len >= 4; len /= 4, s *= 4) {
             const int m = len / 4;
-            for (int p = 0; p < m; p++, w += 3) quarter(ar + s * p, ai + s * p, br + s * 4 * p, bi + s * 4 * p, s * m, s, w);
+            for (int p = 0; p < m; p++, w += 3) quarter(ar + s * p, ai + s * p, br + s * 4 * p, bi + s * 4 * p, s * m, s, w, several > 1);
             std::swap(ar, br);
             std::swap(ai, bi);
         }
@@ -129,9 +132,13 @@ class SplitFft {
   private:
     std::vector<Cpx> turns_;
 
-    static void quarter(const float * __restrict xr, const float * __restrict xi, float * __restrict yr, float * __restrict yi, int gap, int s, const Cpx * w) {
+    static void quarter(const float * __restrict xr, const float * __restrict xi, float * __restrict yr, float * __restrict yi, int gap, int s, const Cpx * w, bool wide) {
         const float w1r = w[0].re, w1i = w[0].im, w2r = w[1].re, w2i = w[1].im, w3r = w[2].re, w3i = w[2].im;
-        for (int q = 0; q < s; q++) {
+        int         q0  = 0;
+#ifdef HSVC_AVX2
+        if (wide && has_fast_dot()) q0 = quarter_avx2(xr, xi, yr, yi, gap, s, &w[0].re);
+#endif
+        for (int q = q0; q < s; q++) {
             const float sr = xr[q] + xr[q + 2 * gap], si = xi[q] + xi[q + 2 * gap], tr = xr[q] - xr[q + 2 * gap], ti = xi[q] - xi[q + 2 * gap];
             const float ur = xr[q + gap] + xr[q + 3 * gap], ui = xi[q + gap] + xi[q + 3 * gap], vr = xr[q + gap] - xr[q + 3 * gap], vi = xi[q + gap] - xi[q + 3 * gap];
             const float br = tr + vi, bi = ti - vr, cr = sr - ur, ci = si - ui, dr = tr - vi, di = ti + vr;
@@ -154,6 +161,31 @@ class PowerFft {
 
     explicit PowerFft(int size) : n(size), half_(size / 2), fft_(size / 2) {
         for (int k = 0; k <= half_; k++) split_.push_back(unit_turn(k, n));
+    }
+
+    static constexpr int kSeveral = 8;
+
+    // kSeveral frames at once, x and power have them taking turns, [n][kSeveral] and [n/2+1][kSeveral]
+    void run_several(const float * x, std::vector<float> & work, float * power) const {
+        constexpr int S = kSeveral;
+        const int     h = half_;
+        work.resize((size_t) h * 4 * S);
+        float *ar = work.data(), *ai = ar + (size_t) h * S, *br = ai + (size_t) h * S, *bi = br + (size_t) h * S;
+        for (int i = 0; i < h; i++) {
+            std::copy_n(x + (size_t) 2 * i * S, S, ar + (size_t) i * S);
+            std::copy_n(x + (size_t) (2 * i + 1) * S, S, ai + (size_t) i * S);
+        }
+        fft_.run(ar, ai, br, bi, S);
+        for (int k = 0; k <= h; k++) {
+            const size_t a = (size_t) (k == h ? 0 : k) * S, b = (size_t) (k == 0 ? 0 : h - k) * S;
+            const Cpx    t = split_[k];
+            float *      p = power + (size_t) k * S;
+            for (int j = 0; j < S; j++) {
+                const float er = ar[a + j] + ar[b + j], ei = ai[a + j] - ai[b + j], dr = ar[a + j] - ar[b + j], di = ai[a + j] + ai[b + j];
+                const float re = 0.5f * (er + t.re * di + t.im * dr), im = 0.5f * (ei + t.im * di - t.re * dr);
+                p[j]           = re * re + im * im;
+            }
+        }
     }
 
     // work keeps its memory between frames, power gets bins 0..n/2
@@ -314,9 +346,16 @@ inline std::vector<float> resample(const std::vector<float> & x, int from, int t
     const std::vector<float> & table = *kept;
     std::vector<float> out((size_t) std::llround((double) x.size() * to / from));
     parallel_for((int) out.size(), [&](int i0_, int i1) {
-        for (int i = i0_; i < i1; i++) {
-            const int64_t pos = (int64_t) i * down, base = pos / up - half + 1;
-            const float * h   = table.data() + (size_t) (pos % up) * taps;
+        // counted along, two divisions a sample cost more than the taps on older cpus
+        const int whole = down / up, part = down % up;
+        int64_t   base  = (int64_t) i0_ * down / up - half + 1;
+        int       phase = (int) ((int64_t) i0_ * down % up);
+        for (int i = i0_; i < i1; i++, base += whole, phase += part) {
+            if (phase >= up) {
+                phase -= up;
+                base++;
+            }
+            const float * h = table.data() + (size_t) phase * taps;
             if (base >= 0 && base + taps <= (int64_t) x.size()) {
                 out[i] = dot(x.data() + base, h, taps);
                 continue;
