@@ -20,7 +20,7 @@ This is the engine behind [Runo](https://github.com/HoppouAI/Runo), our music ap
 | **ACE-Step 1.5** | Text to music, the composer LM, repaint and covers, understand and align, stem separation and dereverb with BS-RoFormer or Meta's Stem Fission, and echo removal with UVR's De-Echo. | 6 GB and up |
 | **YuE2** | Writes a lead sheet and sings it. Comes with the SheetSage2 and SheetSage2-Refined transcribers, the YuE2 VAE and the audio tokenizers. | 8 GB for 3B, 10 GB or more for FTW 4.6B |
 | **Lyrics aligner** | Places each lyric line on a finished song, so lyrics can follow along while it plays. | small, fits next to the others |
-| **Transcription** | Writes down what is sung or said with Qwen3-ASR, in 30 languages. It cuts a song at quiet spots and writes all the pieces at once. | about 3 GB for 0.6B, 5 GB for 1.7B while it listens |
+| **Transcription** | Writes down what is sung or said with Qwen3-ASR, in 30 languages. It cuts a song at quiet spots and writes all the pieces at once. | about 4 GB for 0.6B, 5 GB for 1.7B while it listens |
 | **Voice conversion** | Sings a vocal again with a trained voice, HSVC and RVC (v1 and v2) both work. It keeps the melody, timing and words of the take you give it. | about 1.2 GB |
 | **Studio** | Hears which effects are on a vocal, so Runo Studio can copy the effects of one vocal onto another. Also turns recordings into MIDI notes with Dettato: one instrument, drums, or a whole mix with a track per instrument. | about 1 GB while it listens, 2 to 5 GB for notes |
 
