@@ -57,6 +57,7 @@ The [releases](https://github.com/HoppouAI/runo.cpp/releases) have ready made bu
 | `runo-server-windows-vulkan.zip` | Windows 10 and 11, x64, any card |
 | `runo-server-linux-vulkan.tar.gz` | Linux x64, any card |
 | `runo-server-linux-cuda.tar.gz` | Linux x64 with an NVIDIA V100, RTX 20, RTX 30 or RTX 40 card and driver 525 or newer |
+| `runo-server-linux-cuda-update-12.9.tar.gz` | The same without the CUDA libraries, a lot smaller. Unpack it over the Linux CUDA one you already have, or use it if you have CUDA 12.9 installed |
 
 All of them need a CPU with AVX2, and the Linux ones need glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35 and up). The Vulkan ones need a GPU driver with Vulkan support.
 

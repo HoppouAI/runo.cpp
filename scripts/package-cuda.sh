@@ -16,5 +16,10 @@ cp -r "$BUILD/bin/runo-server" LICENSE NOTICE licenses "$PKG/"
 cp "$CUDA/EULA.txt" "$PKG/licenses/NVIDIA-CUDA.EULA.txt"
 for lib in libcudart.so.12 libcublas.so.12 libcublasLt.so.12; do cp -L "$CUDA/targets/x86_64-linux/lib/$lib" "$PKG/"; done
 patchelf --set-rpath '$ORIGIN' "$PKG/runo-server"
+VERSION="$("$CUDA/bin/nvcc" --version | sed -n 's/.*release \([0-9]*\.[0-9]*\).*/\1/p')"
+[ -n "$VERSION" ] || { echo "no cuda version from nvcc"; exit 1; }
+echo "$VERSION" > "$PKG/cuda-version.txt"
 tar -C "$PKG" -czf "$BUILD/runo-server-linux-cuda.tar.gz" .
+# the same without the cuda libs, for people who have them from an earlier release
+tar -C "$PKG" --exclude='libcu*.so*' -czf "$BUILD/runo-server-linux-cuda-update-$VERSION.tar.gz" .
 echo "PACKAGE OK $BUILD/runo-server-linux-cuda.tar.gz"
