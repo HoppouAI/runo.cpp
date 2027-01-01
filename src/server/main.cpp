@@ -8,6 +8,7 @@
 #include "studio.h"
 #include "version.h"
 #include "voice.h"
+#include "words.h"
 
 #include "ggml-backend.h"
 
@@ -328,7 +329,8 @@ void usage() {
             "POST /lyrics/align, POST /lyrics/model, GET /lyrics/status for the lyrics aligner,\n"
             "POST /voice/convert, POST /voice/models, GET /voice/status for voice conversion,\n"
             "POST /studio/effects/listen, POST /studio/models, GET /studio/status for matching effects,\n"
-            "POST /studio/notes, GET /studio/notes/status for turning recordings into notes.\n",
+            "POST /studio/notes, GET /studio/notes/status for turning recordings into notes,\n"
+            "POST /words/transcribe, GET /words/status for writing down what is sung.\n",
             RUNO_VERSION);
 }
 
@@ -406,6 +408,7 @@ int main(int argc, char ** argv) {
         runo::voice::configure(voice_models, own.empty() ? "CPU" : own);
         runo::studio::configure(studio_models, own.empty() ? "CPU" : own);
         runo::notes::configure(studio_models, own.empty() ? "CPU" : own);
+        runo::words::configure(own.empty() ? "CPU" : own);
     }
 
     httplib::Server svr;
@@ -531,6 +534,7 @@ int main(int argc, char ** argv) {
     runo::voice::add_routes(svr);
     runo::studio::add_routes(svr);
     runo::notes::add_routes(svr);
+    runo::words::add_routes(svr);
     const char * engine_route = R"(/(ace|yue2|flash)(/.*)?)";
     svr.Get(engine_route, dispatch);
     svr.Post(engine_route, dispatch);
@@ -561,6 +565,7 @@ int main(int argc, char ** argv) {
     runo::voice::release();
     runo::studio::release();
     runo::notes::release();
+    runo::words::release();
     fprintf(stderr, "[runo] bye\n");
     runo::logs_stop();
     return rc;

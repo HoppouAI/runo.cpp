@@ -20,6 +20,7 @@ This is the engine behind [Runo](https://github.com/HoppouAI/Runo), our music ap
 | **ACE-Step 1.5** | Text to music, the composer LM, repaint and covers, understand and align, stem separation and dereverb with BS-RoFormer or Meta's Stem Fission, and echo removal with UVR's De-Echo. | 6 GB and up |
 | **YuE2** | Writes a lead sheet and sings it. Comes with the SheetSage2 and SheetSage2-Refined transcribers, the YuE2 VAE and the audio tokenizers. | 8 GB for 3B, 10 GB or more for FTW 4.6B |
 | **Lyrics aligner** | Places each lyric line on a finished song, so lyrics can follow along while it plays. | small, fits next to the others |
+| **Transcription** | Writes down what is sung or said with Qwen3-ASR, in 30 languages. It cuts a song at quiet spots and writes all the pieces at once. | about 3 GB for 0.6B, 5 GB for 1.7B while it listens |
 | **Voice conversion** | Sings a vocal again with a trained voice, HSVC and RVC (v1 and v2) both work. It keeps the melody, timing and words of the take you give it. | about 1.2 GB |
 | **Studio** | Hears which effects are on a vocal, so Runo Studio can copy the effects of one vocal onto another. Also turns recordings into MIDI notes with Dettato: one instrument, drums, or a whole mix with a track per instrument. | about 1 GB while it listens, 2 to 5 GB for notes |
 
@@ -147,6 +148,8 @@ The server routes:
 | `GET /logs`, `GET /<engine>/logs` | Stream the log of the whole server or one engine |
 | `WS /jobs/ws?engine=flash&id=a,b` | Status of the given jobs about 4 times a second until they end |
 | `POST /lyrics/align` | Takes raw f32 mono 16 kHz audio and the lyric lines, returns where each line starts and ends |
+| `POST /words/transcribe` | Takes raw f32 mono 16 kHz audio, returns the words that are sung or said in it |
+| `GET /words/status` | If a transcription is running and how far it is |
 | `POST /voice/convert` | Takes raw f32 audio and a voice, returns the vocal sung by that voice as a 48 kHz wav |
 | `GET /voice/status` | Every voice in the folder, and how far the current conversion is |
 | `POST /voice/models` | Points it at another folder, `{"path": "..."}` |
@@ -163,6 +166,8 @@ Each engine's own routes sit under its prefix:
 | `/flash` | `synth`, `job`, `describe`, `tokenize`, `encode`, `score`, `dehiss`, `props`, `unload` |
 | `/ace` | `synth`, `job`, `lm`, `understand`, `align`, `separate`, `vae`, `props` |
 | `/yue2` | `synth`, `job`, `lm`, `transcribe`, `tokenize`, `vae`, `props` |
+
+`/words/transcribe` takes an `audio` part and a `request` part like `{ "file": "qwen3-asr-1.7b-q8_0.gguf", "audio_file": "qwen3-asr-1.7b-audio-q8_0.gguf" }`, with full paths to the two files of one model. The ggufs from [ggml-org](https://huggingface.co/ggml-org) work as they are. `language` is a name like `English` and skips the guessing, `hint` is text about the recording like names it could get wrong, `piece` is how many seconds the pieces are (8 to 40, 30 when you leave it out), `keep` leaves the model loaded. The answer has the whole `text`, the `language` and the `pieces` with their times. When the model gets stuck repeating a word, that piece is cut in half and tried again.
 
 `/voice/convert` takes a multipart body with an `audio` part and a `request` part:
 
@@ -216,6 +221,7 @@ runo.cpp only exists because of these projects:
 | [MS2 Latent Encoder](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-MS2-Latent-Encoder) | mcnameface | Apache-2.0 code, Flash license weights | The encoder Flash prefers |
 | [Hissyfilter](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-hissyfilter) | mcnameface | Apache-2.0 code, Flash license weights | The optional hiss filter |
 | [w2v-bert-2.0-music-lyrics-ctc](https://huggingface.co/mrfakename/w2v-bert-2.0-music-lyrics-ctc) | mrfakename, from Meta's [w2v-bert-2.0](https://huggingface.co/facebook/w2v-bert-2.0) | MIT | The lyrics aligner |
+| [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) | Alibaba's Qwen team | Apache-2.0 | Writes down what is sung |
 | [HSVC](https://github.com/IAHispano/HSVC), [HSPE](https://huggingface.co/IAHispano/HSPE) | IAHispano | MIT code, HSPE weights non commercial | The voice conversion our port follows, and its small pitch model |
 | [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI), [Applio](https://github.com/IAHispano/Applio) | RVC-Project, IAHispano | MIT | What our RVC port follows |
 | [ContentVec](https://github.com/auspicious3000/contentvec) | Kaizhi Qian and others | MIT | Hears what is sung for RVC voices |
