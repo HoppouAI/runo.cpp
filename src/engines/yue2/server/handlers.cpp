@@ -213,7 +213,7 @@ void handle_transcribe(ServerState & st, const httplib::Request & req, httplib::
         std::string                 e;
         auto progress = [&jb](const sheetsage::Progress & p) { jb.set_progress(p.stage, p.tokens ? p.tokens : p.window, p.windows); };
         if (!st.service.transcribe(audio, tr.options, progress, [&jb]() { return jb.cancel.load(); }, result, &e)) return jb.fail(e);
-        sheetsage::ExportResult exported = sheetsage::export_transcription(result, st.service.transcriber_vocab(), tr.options.melody_only);
+        sheetsage::ExportResult exported = sheetsage::export_transcription(result, st.service.transcriber_vocab(), tr.options.melody_only, tr.options.grid);
         st.service.drop_helpers();
         jb.finish(transcription_json(result, exported).dump(), "application/json");
     });

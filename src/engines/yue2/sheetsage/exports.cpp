@@ -217,6 +217,35 @@ json playback(ExportResult & out, const std::vector<MidiNote> & notes, const std
     return { { "version", 1 }, { "duration", duration }, { "midi", "transcription.mid" }, { "tracks", jtracks }, { "measures", measures }, { "warnings", warnings } };
 }
 
+std::vector<BeatEvent> known_beats(const KnownGrid & grid, const std::vector<BeatEvent> & heard, double end) {
+    const double        period = 60.0 / grid.bpm;
+    std::vector<double> off;
+    for (const BeatEvent & b : heard) off.push_back(b.time - std::round(b.time / period) * period);
+    std::sort(off.begin(), off.end());
+    // mp3s start a few ms late, anything bigger is a beat heard in the wrong place
+    double late = off.empty() ? 0.0 : off[off.size() / 2];
+    if (std::abs(late) > std::min(0.08, period / 8)) late = 0.0;
+    const int bars = std::max(1, (int) std::ceil((end - 0.02) / (period * grid.beats)));
+    std::vector<BeatEvent> beats;
+    for (int i = 0; i <= bars * grid.beats; i++) beats.push_back(BeatEvent{ std::max(0.0, late) + i * period, i % grid.beats + 1, grid.beats, 4 });
+    return beats;
+}
+
+// sections start on a bar, the decoder can place one a hair before it
+std::vector<Interval> on_bars(std::vector<Interval> rows, const std::vector<BeatEvent> & beats) {
+    auto nearest = [&](double t) {
+        double best = beats.front().time;
+        for (const BeatEvent & b : beats) if (b.beat_id == 1 && std::abs(b.time - t) < std::abs(best - t)) best = b.time;
+        return best;
+    };
+    for (Interval & r : rows) {
+        r.start = nearest(r.start);
+        r.end   = nearest(r.end);
+    }
+    rows.erase(std::remove_if(rows.begin(), rows.end(), [](const Interval & r) { return r.end <= r.start; }), rows.end());
+    return rows;
+}
+
 }  // namespace
 
 std::string event_field_text(const Event & e, const Vocab & vocab) {
@@ -250,7 +279,7 @@ std::string event_field_text(const Event & e, const Vocab & vocab) {
     return parts;
 }
 
-ExportResult export_transcription(const Transcription & result, const Vocab & vocab, bool melody_only) {
+ExportResult export_transcription(const Transcription & result, const Vocab & vocab, bool melody_only, const KnownGrid & grid) {
     ExportResult out;
     const double duration = result.duration_seconds;
     std::vector<MidiNote> notes;
@@ -295,6 +324,7 @@ ExportResult export_transcription(const Transcription & result, const Vocab & vo
     out.midis["melody_vocal"]        = midi_bytes(melody_tracks(notes, 0));
     out.midis["melody_instrumental"] = midi_bytes(melody_tracks(notes, 1));
     std::vector<Interval> keys   = interval_rows(result.events, Field::Key, vocab, duration);
+    if (!grid.key.empty()) keys = { Interval{ 0.0, duration, grid.key } };
     std::vector<Interval> chords = correct_chord_rows(interval_rows(result.events, Field::Chord, vocab, duration), keys);
     std::vector<Interval> structs = interval_rows(result.events, Field::Structure, vocab, duration);
     out.labs["chord"]     = rows_text(interval_text(chords));
@@ -321,6 +351,7 @@ ExportResult export_transcription(const Transcription & result, const Vocab & vo
         }
         out.labs["beat"]     = rows_text(beat_rows);
         out.labs["downbeat"] = rows_text(downbeat_rows);
+        if (grid.bpm > 0) beats = known_beats(grid, beats, grid.seconds > 0 ? std::min(grid.seconds, duration) : duration);
         if (beats.size() < 2) { err = "At least two decoded beats are required for ABC"; break; }
         std::vector<double> diffs;
         for (size_t i = beats.size() > 9 ? beats.size() - 9 : 0; i + 1 < beats.size(); i++) diffs.push_back(beats[i + 1].time - beats[i].time);
@@ -330,7 +361,7 @@ ExportResult export_transcription(const Transcription & result, const Vocab & vo
         double end = duration;
         for (const MidiNote & n : notes) end = std::max(end, n.end);
         std::vector<BeatEvent> abc_beats = beats;
-        while (abc_beats.back().time < end - 1e-6) {
+        while (grid.bpm <= 0 && abc_beats.back().time < end - 1e-6) {
             BeatEvent prev = abc_beats.back();
             abc_beats.push_back(BeatEvent{ prev.time + period, prev.beat_id % prev.declared_numerator + 1, prev.declared_numerator, prev.denominator });
         }
@@ -347,7 +378,8 @@ ExportResult export_transcription(const Transcription & result, const Vocab & vo
         };
         if (keys.empty()) { err = "No key was decoded; cannot construct a keyed ABC score"; break; }
         std::vector<MidiNote> clean = notation_notes(notes, out.diagnostics);
-        if (!build_abc_score(clean, abc_beats, clip(chords), clip(keys), clip(structs), melody_only, score, &err)) break;
+        const std::vector<Interval> parts = grid.bpm > 0 ? on_bars(clip(structs), abc_beats) : clip(structs);
+        if (!build_abc_score(clean, abc_beats, clip(chords), clip(keys), parts, melody_only, score, &err)) break;
         if (!score_to_abc(score, out.abc, &err)) break;
         out.diagnostics.insert(out.diagnostics.end(), score.diagnostics.begin(), score.diagnostics.end());
         out.abc_measures = (int) score.measures.size();

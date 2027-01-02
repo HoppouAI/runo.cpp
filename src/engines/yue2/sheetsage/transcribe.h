@@ -24,12 +24,21 @@ struct WindowPlan {
 
 std::vector<WindowPlan> sliding_window_plan(double duration, double window, double overlap, double lookahead);
 
+// the real tempo, bars and key when the caller knows them, the audio has to start on a bar line
+struct KnownGrid {
+    double      bpm     = 0.0;  // 0 = not known, the decoded beats are used
+    int         beats   = 4;
+    double      seconds = 0.0;  // where the music ends, 0 = end of the audio
+    std::string key;            // like A:minor, empty keeps the decoded keys
+};
+
 struct TranscribeOptions {
     double overlap_seconds   = 200.0;
     double lookahead_seconds = 100.0;
     double max_seconds       = 0.0;  // 0 = whole file
     bool   melody_only       = false;
     std::string model;  // which transcriber gguf the service loads, empty takes the refined one when it is there
+    KnownGrid   grid;
 };
 
 struct Progress {

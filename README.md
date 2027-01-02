@@ -169,6 +169,8 @@ Each engine's own routes sit under its prefix:
 
 `/words/transcribe` takes an `audio` part and a `request` part like `{ "file": "qwen3-asr-1.7b-q8_0.gguf", "audio_file": "qwen3-asr-1.7b-audio-q8_0.gguf" }`, with full paths to the two files of one model. The ggufs from [ggml-org](https://huggingface.co/ggml-org) work as they are. `language` is a name like `English` and skips the guessing, `hint` is text about the recording like names it could get wrong, `piece` is how many seconds the pieces are (8 to 40, 30 when you leave it out), `keep` leaves the model loaded. The answer has the whole `text`, the `language` and the `pieces` with their times. When the model gets stuck repeating a word, that piece is cut in half and tried again.
 
+`/yue2/transcribe` takes an `audio` part and a `request` part. When you already know the tempo of the recording, like when it was rendered from midi, add `"grid": { "bpm": 120, "beats": 4, "seconds": 64, "key": "A:minor" }` and the score uses that tempo, bar length and key instead of working them out by listening. The recording has to start on a bar. `seconds` is where the music ends, and you can leave out `seconds` and `key`.
+
 `/voice/convert` takes a multipart body with an `audio` part and a `request` part:
 
 ```json

@@ -30,7 +30,7 @@ struct ExportResult {
     int                                melody_notes = 0, vocal_notes = 0, instrumental_notes = 0, abc_measures = 0;
 };
 
-ExportResult export_transcription(const Transcription & result, const Vocab & vocab, bool melody_only);
+ExportResult export_transcription(const Transcription & result, const Vocab & vocab, bool melody_only, const KnownGrid & grid = {});
 
 bool write_export(const ExportResult & exported, const std::string & dir, std::string * err);
 

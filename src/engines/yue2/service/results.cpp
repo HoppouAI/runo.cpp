@@ -56,6 +56,19 @@ bool TranscribeRequest::parse(const nlohmann::json & j, std::string * err) {
         if (err) *err = "overlap_seconds must be in [0, 300) and lookahead_seconds in [0, overlap_seconds]";
         return false;
     }
+    if (j.contains("grid") && j["grid"].is_object()) {
+        const nlohmann::json & g = j["grid"];
+        options.grid.bpm     = g.value("bpm", 0.0);
+        options.grid.beats   = g.value("beats", 4);
+        options.grid.seconds = g.value("seconds", 0.0);
+        options.grid.key     = g.value("key", std::string());
+        std::string key, why;
+        if (options.grid.bpm < 20 || options.grid.bpm > 400 || options.grid.beats < 1 || options.grid.beats > 16 || options.grid.seconds < 0 ||
+            (!options.grid.key.empty() && !sheetsage::key_symbol_to_abc(options.grid.key, key, &why))) {
+            if (err) *err = "grid needs a bpm of 20 to 400, 1 to 16 beats and a key like A:minor";
+            return false;
+        }
+    }
     return true;
 }
 
